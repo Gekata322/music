@@ -180,7 +180,7 @@ final class SpotifyAuthService: NSObject, ObservableObject {
                 }
             }
             session.presentationContextProvider = self
-            session.prefersEphemeralWebSession = true
+            session.prefersEphemeralWebBrowserSession = true
             self.webAuthSession = session   // держим сильную ссылку, пока окно открыто
             session.start()
         }
