@@ -2,7 +2,8 @@
 //  RootTabView.swift
 //  Music
 //
-//  Три вкладки приложения: Плеер, ИИ-Диджей, Медиатека и Настройки.
+//  Три вкладки: Поиск, Медиатека, ИИ-Диджей.
+//  Мини-плеер закреплён над панелью вкладок в каждом разделе.
 //
 
 import SwiftUI
@@ -10,14 +11,14 @@ import SwiftUI
 struct RootTabView: View {
     var body: some View {
         TabView {
-            PlayerView()
-                .tabItem { Label("Плеер", systemImage: "play.circle.fill") }
+            SearchView()
+                .tabItem { Label("Поиск", systemImage: "magnifyingglass") }
+
+            LibraryView()
+                .tabItem { Label("Медиатека", systemImage: "music.note.list") }
 
             AIDJView()
                 .tabItem { Label("ИИ-Диджей", systemImage: "sparkles") }
-
-            LibraryAndSettingsView()
-                .tabItem { Label("Медиатека", systemImage: "music.note.list") }
         }
     }
 }

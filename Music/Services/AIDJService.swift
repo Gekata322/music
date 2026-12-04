@@ -2,17 +2,21 @@
 //  AIDJService.swift
 //  Music
 //
-//  AI-диджей: подбор треков из медиатеки пользователя по текстовому запросу.
+//  ИИ-диджей с двумя режимами:
+//    1. «Из медиатеки» — выбирает треки из локальной медиатеки пользователя
+//       (избранное + история) под текстовый запрос.
+//    2. «Сгенерировать» — придумывает плейлист по запросу: возвращает список
+//       «Исполнитель — Название трека», приложение само находит каждый трек
+//       поиском YouTube и сразу запускает очередь.
+//
 //  Поддерживаются два провайдера:
 //    - Google Gemini (generativelanguage.googleapis.com);
 //    - любой OpenAI-совместимый REST-эндпоинт (/chat/completions):
-//      OpenAI, DeepSeek, OpenRouter, локальный сервер Ollama и т.п.
+//      OpenAI, DeepSeek, OpenRouter, локальный Ollama и т.п.
 //
-//  Контракт с моделью: на вход — системная инструкция со правилами + список
-//  треков медиатеки ("id | артисты | название") + текстовый запрос пользователя;
-//  на выходе модель обязана вернуть СТРОГО валидный JSON:
-//      {"track_ids": ["<id_1>", "<id_2>"], "comment": "<объяснение подбора>"}
-//  Сервис отбрасывает выдуманные ID (не из медиатеки) и возвращает чистый список.
+//  Контракт с моделью: на выходе СТРОГО валидный JSON:
+//      режим 1: {"track_ids": [...], "comment": "..."}   (id — только из списка)
+//      режим 2: {"tracks": [{"artist": "...", "title": "..."}], "comment": "..."}
 //  API-ключ и параметры провайдера хранятся в Keychain.
 //
 
@@ -44,7 +48,7 @@ enum AIProvider: String, CaseIterable, Identifiable {
         }
     }
 
-    /// Модель по умолчанию — дешёвая и быстрая, для подбора треков её достаточно.
+    /// Модель по умолчанию — дешёвая и быстрая.
     var defaultModel: String {
         switch self {
         case .gemini: return "gemini-2.5-flash"
@@ -52,7 +56,7 @@ enum AIProvider: String, CaseIterable, Identifiable {
         }
     }
 
-    /// Подсказка-плейсхолдер для поля API-ключа в настройках.
+    /// Подсказка-плейсхолдер для поля API-ключа.
     var apiKeyPlaceholder: String {
         switch self {
         case .gemini: return "AIza..."
@@ -75,9 +79,9 @@ enum AIServiceError: Error, LocalizedError {
     var errorDescription: String? {
         switch self {
         case .notConfigured:
-            return "AI не настроен. Выбери провайдера и укажи API-ключ в настройках."
+            return "AI не настроен. Укажи провайдера и API-ключ в Настройках."
         case .emptyLibrary:
-            return "Медиатека пуста — ИИ не из чего выбирать. Сначала сохрани треки в Spotify."
+            return "Медиатека пуста — ИИ не из чего выбирать. Добавь треки в избранное (звёздочка в поиске) или послушай что-нибудь."
         case .emptyResponse:
             return "AI-сервис вернул пустой ответ. Попробуй ещё раз."
         case .badResponseFormat(let detail):
@@ -87,12 +91,12 @@ enum AIServiceError: Error, LocalizedError {
         case .http(let status, let message):
             return "AI-сервис вернул ошибку \(status): \(message)"
         case .noUsableTracks:
-            return "ИИ не выбрал ни одного трека из медиатеки. Попробуй переформулировать запрос."
+            return "ИИ не предложил ни одного рабочего трека. Попробуй переформулировать запрос."
         }
     }
 }
 
-// MARK: - Конфигурация и результат
+// MARK: - Конфигурация и результаты
 
 /// Настройки AI-провайдера. Хранятся в Keychain (API-ключ — секрет).
 struct AIConfiguration {
@@ -122,15 +126,25 @@ struct AIConfiguration {
     }
 }
 
-/// Результат подбора: чистый список Spotify ID + объяснение.
+/// Результат подбора из медиатеки: список id (videoId) + объяснение.
 struct AISelectionResult {
-    /// Spotify ID треков в порядке воспроизведения — только те, что есть в медиатеке.
     let trackIDs: [String]
-    /// Короткое объяснение подбора от ИИ (для показа пользователю).
     let comment: String
-    /// Сколько предложенных моделью ID не нашлось в медиатеке (для отладки промпта).
     let ignoredSuggestions: Int
-    /// Какой провайдер и модель дали подборку.
+    let provider: AIProvider
+    let model: String
+}
+
+/// Один трек из сгенерированного плейлиста.
+struct AITrackSuggestion: Equatable {
+    let artist: String
+    let title: String
+}
+
+/// Сгенерированный плейлист целиком.
+struct AIGeneratedTracks {
+    let tracks: [AITrackSuggestion]
+    let comment: String
     let provider: AIProvider
     let model: String
 }
@@ -150,7 +164,7 @@ final class AIDJService {
     }
 
     /// Сколько треков максимум передаём модели: защита от гигантских медиатек
-    /// и лимитов контекста. 600 строк ≈ 12–15 тысяч токенов — влезает во все модели.
+    /// и лимитов контекста.
     private static let maxLibraryTracksInPrompt = 600
 
     private let keychain: KeychainStore
@@ -169,7 +183,7 @@ final class AIDJService {
         return !apiKey.isEmpty
     }
 
-    /// Сохраняет конфигурацию AI (вызывается из SettingsView).
+    /// Сохраняет конфигурацию AI (вызывается из настроек и онбординга).
     func saveConfiguration(_ configuration: AIConfiguration) {
         let trimmedKey = configuration.apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
         try? keychain.setString(configuration.provider.rawValue, forKey: KeychainKey.provider)
@@ -196,63 +210,51 @@ final class AIDJService {
         keychain.removeValue(forKey: KeychainKey.model)
     }
 
-    /// Быстрая проверка, что ключ и модель рабочие (кнопка «Проверить» в настройках).
-    /// Бросает ошибку с понятным описанием, если сервис недоступен или ключ неверный.
+    /// Быстрая проверка, что ключ и модель рабочие (кнопка «Проверить»).
     func testConfiguration(_ configuration: AIConfiguration) async throws {
+        let instruction = "Ты отвечаешь строго валидным JSON."
         let prompt = "Ответь строго JSON: {\"ok\": true}"
         switch configuration.provider {
         case .gemini:
-            _ = try await requestGemini(prompt: prompt, configuration: configuration)
+            _ = try await requestGemini(prompt: instruction + "\n\n" + prompt, configuration: configuration)
         case .openAICompatible:
-            _ = try await requestOpenAICompatible(prompt: prompt, configuration: configuration)
+            _ = try await requestOpenAICompatible(prompt: prompt, systemInstruction: instruction, configuration: configuration)
         }
     }
 
-    // MARK: Подбор треков
+    // MARK: Режим 1 — подбор из медиатеки
 
     /// Просит AI выбрать треки из переданной медиатеки под текстовый запрос.
-    /// `library` — треки из SpotifyAPIService (сохранённые, плейлист или топ).
-    /// Возвращает только ID, реально присутствующие в `library`.
-    func selectTracks(from library: [SpotifyTrack], userRequest: String) async throws -> AISelectionResult {
+    /// Возвращает только videoId, реально присутствующие в списке, в порядке ИИ.
+    func selectTracksFromLibrary(_ tracks: [Track], userRequest: String, limit: Int = 30) async throws -> AISelectionResult {
         guard let configuration = loadConfiguration() else {
             throw AIServiceError.notConfigured
         }
 
-        let tracks = Self.preparedLibrary(from: library)
-        guard !tracks.isEmpty else { throw AIServiceError.emptyLibrary }
+        let catalog = Self.deduplicated(tracks)
+        guard !catalog.isEmpty else { throw AIServiceError.emptyLibrary }
 
-        let userContent = Self.buildUserContent(
-            library: Array(tracks.prefix(Self.maxLibraryTracksInPrompt)),
-            userRequest: userRequest
-        )
+        let capped = Array(catalog.prefix(Self.maxLibraryTracksInPrompt))
+        let instruction = Self.libraryInstruction(limit: limit)
+        let userContent = Self.buildLibraryContent(library: capped, userRequest: userRequest)
 
-        // Запрос к модели: у Gemini промпт одной строкой,
-        // у OpenAI-совместимых — system + user.
         let modelOutput: String
         switch configuration.provider {
         case .gemini:
-            modelOutput = try await requestGemini(
-                prompt: Self.systemInstruction + "\n\n" + userContent,
-                configuration: configuration
-            )
+            modelOutput = try await requestGemini(prompt: instruction + "\n\n" + userContent, configuration: configuration)
         case .openAICompatible:
-            modelOutput = try await requestOpenAICompatible(
-                prompt: userContent,
-                configuration: configuration
-            )
+            modelOutput = try await requestOpenAICompatible(prompt: userContent, systemInstruction: instruction, configuration: configuration)
         }
 
-        // Разбор строгого JSON: {"track_ids": [...], "comment": "..."}
-        let parsed = try Self.parseRecommendation(modelOutput)
+        let parsed = try Self.parseTrackIDs(modelOutput)
 
-        // Фильтрация: модель обязана выбирать из списка, но может ошибиться —
-        // выдуманные ID отбрасываем, порядок и уникальность сохраняем.
-        let knownIDs = Set(tracks.map { $0.bareSpotifyID })
+        // Фильтрация: выдуманные id отбрасываем, порядок и уникальность сохраняем.
+        let knownIDs = Set(capped.map(\.videoId))
         var accepted: [String] = []
         var seen = Set<String>()
         var ignored = 0
-        for suggestion in parsed.trackIDs {
-            guard let id = Self.normalizedSpotifyID(from: suggestion) else { continue }
+        for suggestion in parsed.ids {
+            let id = suggestion.trimmingCharacters(in: .whitespacesAndNewlines)
             guard knownIDs.contains(id) else {
                 ignored += 1
                 continue
@@ -271,35 +273,75 @@ final class AIDJService {
                                  model: configuration.model)
     }
 
-    // MARK: Промпт
+    private static func libraryInstruction(limit: Int) -> String {
+        """
+        Ты — персональный ИИ-диджей в музыкальном приложении.
+        Тебе дают медиатеку пользователя (треки, которые у него реально сохранены) и его текстовый запрос.
 
-    /// Системная инструкция: правила выбора и формат ответа. Одинакова для всех провайдеров.
-    private static let systemInstruction = """
-    Ты — персональный ИИ-диджей в музыкальном приложении.
-    Тебе дают медиатеку пользователя (список треков, которые у него реально есть) и его текстовый запрос.
+        ПРАВИЛА:
+        1. Выбирай треки ТОЛЬКО из переданного списка. Не выдумывай id.
+        2. Учитывай запрос: настроение, жанр, ситуацию; порядок треков = порядок воспроизведения.
+        3. Выбери до \(limit) треков (можно меньше, если список короткий).
+        4. Ответь СТРОГО одним валидным JSON-объектом, без markdown-обёртки и без текста вокруг, в формате:
+        {"track_ids": ["<id_1>", "<id_2>"], "comment": "<короткое объяснение подбора на русском, 1-2 предложения>"}
+        """
+    }
 
-    ПРАВИЛА:
-    1. Выбирай треки ТОЛЬКО из переданного списка. Не выдумывай ID и не предлагай треки вне списка.
-    2. Учитывай запрос: настроение, жанр, ситуацию, время суток; подбирай похожих артистов внутри медиатеки.
-    3. Порядок треков в ответе = порядок воспроизведения. Начни с трека, который сразу задаёт настроение.
-    4. Обычно выбирай 10–30 треков, если пользователь не попросил другое количество.
-    5. Ответь СТРОГО одним валидным JSON-объектом, без markdown-обёртки и без какого-либо текста вокруг, в формате:
-    {"track_ids": ["<id_1>", "<id_2>"], "comment": "<короткое объяснение подбора на русском, 1-2 предложения>"}
-    """
-
-    /// Список медиатеки + запрос пользователя (роль user для OpenAI, часть промпта для Gemini).
-    private static func buildUserContent(library: [SpotifyTrack], userRequest: String) -> String {
+    private static func buildLibraryContent(library: [Track], userRequest: String) -> String {
         let request = userRequest.trimmingCharacters(in: .whitespacesAndNewlines)
-
         var lines: [String] = []
-        lines.append("МЕДИАТЕКА (формат: id | артисты | название):")
+        lines.append("МЕДИАТЕКА (формат: id | исполнитель | название):")
         for track in library {
-            let artists = track.artistNames.isEmpty ? "неизвестный исполнитель" : track.artistNames
-            lines.append("\(track.bareSpotifyID) | \(artists) | \(track.name)")
+            let artist = track.artist.isEmpty ? "неизвестный исполнитель" : track.artist
+            lines.append("\(track.videoId) | \(artist) | \(track.title)")
         }
         lines.append("")
-        lines.append("ЗАПРОС ПОЛЬЗОВАТЕЛЯ: \(request.isEmpty ? "Составь приятную подборку на твой вкус." : request)")
+        lines.append("ЗАПРОС ПОЛЬЗОВАТЕЛЯ: \(request.isEmpty ? "Собери приятный микс на твой вкус." : request)")
         return lines.joined(separator: "\n")
+    }
+
+    // MARK: Режим 2 — генерация нового плейлиста
+
+    /// Просит AI придумать плейлист «Исполнитель — Название» по запросу.
+    /// Приложение потом само находит треки поиском YouTube.
+    func generatePlaylist(userRequest: String, trackCount: Int) async throws -> AIGeneratedTracks {
+        guard let configuration = loadConfiguration() else {
+            throw AIServiceError.notConfigured
+        }
+
+        let count = max(3, min(trackCount, 30))
+        let trimmed = userRequest.trimmingCharacters(in: .whitespacesAndNewlines)
+        let userContent = "ЗАПРОС ПОЛЬЗОВАТЕЛЯ: \(trimmed.isEmpty ? "Собери бодрый плейлист на каждый день." : trimmed)"
+        let instruction = Self.generationInstruction(count: count)
+
+        let modelOutput: String
+        switch configuration.provider {
+        case .gemini:
+            modelOutput = try await requestGemini(prompt: instruction + "\n\n" + userContent, configuration: configuration)
+        case .openAICompatible:
+            modelOutput = try await requestOpenAICompatible(prompt: userContent, systemInstruction: instruction, configuration: configuration)
+        }
+
+        let parsed = try Self.parseGeneratedTracks(modelOutput)
+        guard !parsed.tracks.isEmpty else { throw AIServiceError.noUsableTracks }
+
+        return AIGeneratedTracks(tracks: parsed.tracks,
+                                 comment: parsed.comment,
+                                 provider: configuration.provider,
+                                 model: configuration.model)
+    }
+
+    private static func generationInstruction(count: Int) -> String {
+        """
+        Ты — персональный ИИ-диджей. Составь плейлист из \(count) реальных существующих песен под запрос пользователя.
+
+        ПРАВИЛА:
+        1. Только реальные песни: точные названия и исполнители, ничего выдуманного.
+        2. Треки должны сочетаться по жанру и настроению и плавно перетекать друг в друга.
+        3. Разнообразь: не больше двух песен одного исполнителя.
+        4. Ответь СТРОГО одним валидным JSON-объектом, без markdown-обёртки и без текста вокруг, в формате:
+        {"tracks": [{"artist": "Исполнитель", "title": "Название трека"}], "comment": "<короткое пояснение подбора на русском>"}
+        """
     }
 
     // MARK: Google Gemini
@@ -318,7 +360,7 @@ final class AIDJService {
 
         var request = URLRequest(url: url)
         request.httpMethod = "POST"
-        request.timeoutInterval = 90   // подбор по большой медиатеке может думать дольше обычного запроса
+        request.timeoutInterval = 90
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
 
         let body: [String: Any] = [
@@ -329,7 +371,7 @@ final class AIDJService {
                 // Жёсткий JSON на уровне API — markdown-обёртка не появится в принципе.
                 "responseMimeType": "application/json",
                 "temperature": 0.9,
-                "maxOutputTokens": 2048
+                "maxOutputTokens": 4096
             ]
         ]
         request.httpBody = try JSONSerialization.data(withJSONObject: body)
@@ -366,7 +408,7 @@ final class AIDJService {
     // MARK: OpenAI-совместимый REST
 
     /// POST {base}/chat/completions (Authorization: Bearer <ключ>) -> choices[0].message.content
-    private func requestOpenAICompatible(prompt: String, configuration: AIConfiguration) async throws -> String {
+    private func requestOpenAICompatible(prompt: String, systemInstruction: String, configuration: AIConfiguration) async throws -> String {
         let base = Self.normalizedBaseURL(configuration.baseURL)
         guard let url = URL(string: "\(base)/chat/completions") else {
             throw AIServiceError.badResponseFormat(detail: "Некорректный base URL: «\(configuration.baseURL)»")
@@ -379,7 +421,7 @@ final class AIDJService {
         request.setValue("Bearer \(configuration.apiKey)", forHTTPHeaderField: "Authorization")
 
         // Некоторые OpenAI-совместимые серверы не знают response_format или temperature:
-        // при 400 с упоминанием поля пробуем ещё раз без него (максимум 2 среза полей).
+        // при 400 с упоминанием поля пробуем ещё раз без него.
         var omitResponseFormat = false
         var omitTemperature = false
 
@@ -387,12 +429,11 @@ final class AIDJService {
             var body: [String: Any] = [
                 "model": configuration.model,
                 "messages": [
-                    ["role": "system", "content": Self.systemInstruction],
+                    ["role": "system", "content": systemInstruction],
                     ["role": "user", "content": prompt]
                 ]
             ]
             if !omitResponseFormat {
-                // Просим JSON-режим; требование дублируется в промпте, так что и без него сработает.
                 body["response_format"] = ["type": "json_object"]
             }
             if !omitTemperature {
@@ -459,8 +500,7 @@ final class AIDJService {
         return data
     }
 
-    /// Достаёт понятное сообщение об ошибке из тела ответа
-    /// (формат OpenAI и Gemini: {"error": {"message": ...}}).
+    /// Достаёт понятное сообщение об ошибке из тела ответа.
     private static func extractAPIErrorMessage(from data: Data) -> String? {
         if let json = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] {
             if let error = json["error"] as? [String: Any],
@@ -477,9 +517,9 @@ final class AIDJService {
         return String(raw.prefix(300))
     }
 
-    // MARK: Разбор ответа модели
+    // MARK: Разбор ответов модели
 
-    private static func parseRecommendation(_ output: String) throws -> (trackIDs: [String], comment: String) {
+    private static func parseTrackIDs(_ output: String) throws -> (ids: [String], comment: String) {
         guard let jsonString = extractJSONObject(from: output),
               let jsonData = jsonString.data(using: .utf8),
               let json = (try? JSONSerialization.jsonObject(with: jsonData)) as? [String: Any] else {
@@ -487,18 +527,15 @@ final class AIDJService {
             throw AIServiceError.badResponseFormat(detail: "Фрагмент ответа: «\(snippet)»")
         }
 
-        // Основной ключ — track_ids; на случай, если модель чуть отклонится от
-        // формата, принимаем частые варианты написания.
         let rawSuggestions = json["track_ids"] ?? json["trackIds"] ?? json["tracks"] ?? json["ids"]
         var ids: [String] = []
         if let strings = rawSuggestions as? [String] {
             ids = strings
         } else if let objects = rawSuggestions as? [[String: Any]] {
-            // {"tracks": [{"id": "...", "name": "..."}]}
             ids = objects.compactMap { $0["id"] as? String }
         } else if let mixed = rawSuggestions as? [Any] {
             ids = mixed.compactMap {
-                ($0 as? String) ?? (($0 as? [String: Any])?["id"] as? String)
+                ($0 as? String) ?? (($0 as? [String: Any])? ["id"] as? String)
             }
         }
 
@@ -510,12 +547,58 @@ final class AIDJService {
         return (ids, comment.trimmingCharacters(in: .whitespacesAndNewlines))
     }
 
+    private static func parseGeneratedTracks(_ output: String) throws -> (tracks: [AITrackSuggestion], comment: String) {
+        guard let jsonString = extractJSONObject(from: output),
+              let jsonData = jsonString.data(using: .utf8),
+              let json = (try? JSONSerialization.jsonObject(with: jsonData)) as? [String: Any] else {
+            let snippet = String(output.trimmingCharacters(in: .whitespacesAndNewlines).prefix(200))
+            throw AIServiceError.badResponseFormat(detail: "Фрагмент ответа: «\(snippet)»")
+        }
+
+        var suggestions: [AITrackSuggestion] = []
+        let rawTracks = json["tracks"] ?? json["songs"] ?? json["items"]
+
+        if let objects = rawTracks as? [[String: Any]] {
+            for object in objects {
+                let title = ((object["title"] as? String)
+                    ?? (object["name"] as? String)
+                    ?? (object["track"] as? String)) ?? ""
+                let artist = ((object["artist"] as? String)
+                    ?? (object["author"] as? String)
+                    ?? (object["performer"] as? String)) ?? ""
+                let cleanTitle = title.trimmingCharacters(in: .whitespacesAndNewlines)
+                let cleanArtist = artist.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !cleanTitle.isEmpty else { continue }
+                suggestions.append(AITrackSuggestion(artist: cleanArtist.removingTopicSuffix(), title: cleanTitle))
+            }
+        } else if let lines = rawTracks as? [String] {
+            // Запасной формат: ["Исполнитель — Название", ...]
+            for line in lines {
+                for separator in [" - ", " – ", " — "] {
+                    if let range = line.range(of: separator) {
+                        let artist = String(line[..<range.lowerBound]).trimmingCharacters(in: .whitespaces)
+                        let title = String(line[range.upperBound...]).trimmingCharacters(in: .whitespaces)
+                        if !title.isEmpty {
+                            suggestions.append(AITrackSuggestion(artist: artist.removingTopicSuffix(), title: title))
+                        }
+                        break
+                    }
+                }
+            }
+        }
+
+        let comment = ((json["comment"] as? String)
+            ?? (json["explanation"] as? String)
+            ?? (json["reason"] as? String)) ?? ""
+
+        return (suggestions, comment.trimmingCharacters(in: .whitespacesAndNewlines))
+    }
+
     /// Снимает markdown-обёртку ```json ... ``` и обрезает всё вокруг фигурных скобок.
     private static func extractJSONObject(from text: String) -> String? {
         var trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
 
         if trimmed.hasPrefix("```") {
-            // Убираем первую строку ("```json") и закрывающий забор ("```").
             if let firstNewline = trimmed.firstIndex(of: "\n") {
                 trimmed = String(trimmed[trimmed.index(after: firstNewline)...])
             }
@@ -531,36 +614,11 @@ final class AIDJService {
         return String(trimmed[openingBrace...closingBrace])
     }
 
-    /// Приводит ответ модели к голому Spotify ID (принимает и "spotify:track:...", и ссылку).
-    private static func normalizedSpotifyID(from raw: String) -> String? {
-        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        if trimmed.isEmpty { return nil }
-        if trimmed.hasPrefix("spotify:track:") {
-            let id = String(trimmed.dropFirst("spotify:track:".count))
-            return id.isEmpty ? nil : id
-        }
-        if let range = trimmed.range(of: "open.spotify.com/track/") {
-            // Spotify ID — 22 символа base62 после /track/.
-            let id = trimmed[range.upperBound...].prefix(22)
-            return id.isEmpty ? nil : String(id)
-        }
-        return trimmed
-    }
-
     // MARK: Вспомогательные
 
-    /// Готовит медиатеку: только реальные треки каталога (у локальных файлов Spotify
-    /// id == nil — ИИ такие выбрать не должен), без дубликатов.
-    private static func preparedLibrary(from library: [SpotifyTrack]) -> [SpotifyTrack] {
+    private static func deduplicated(_ tracks: [Track]) -> [Track] {
         var seen = Set<String>()
-        var unique: [SpotifyTrack] = []
-        for track in library {
-            guard let id = track.id else { continue }   // локальные файлы пропускаем
-            if seen.insert(id).inserted {
-                unique.append(track)
-            }
-        }
-        return unique
+        return tracks.filter { seen.insert($0.videoId).inserted }
     }
 
     private static func normalizedBaseURL(_ raw: String) -> String {

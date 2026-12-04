@@ -2,23 +2,29 @@
 //  AIDJView.swift
 //  Music
 //
-//  Таб «ИИ-Диджей»: текстовый запрос, источник треков, результат подбора
-//  (объяснение ИИ + список) и действия «Слушать» / «В плейлист».
+//  Таб «ИИ-Диджей»: два режима (микс из медиатеки / генерация нового
+//  плейлиста по запросу), текстовый запрос и результат с действиями.
 //
 
 import SwiftUI
 
 struct AIDJView: View {
     @StateObject private var model = AIDJViewModel()
+    @State private var isSettingsShown = false
 
     var body: some View {
         NavigationStack {
             ScrollView {
                 VStack(alignment: .leading, spacing: 16) {
+                    modePicker
                     requestField
                     suggestionChips
-                    sourceMenu
+                    countSlider
                     runButton
+
+                    if model.phase == .thinking || model.phase == .searching {
+                        statusSection
+                    }
 
                     if model.phase == .ready {
                         resultSection
@@ -27,17 +33,48 @@ struct AIDJView: View {
                 .padding(16)
             }
             .navigationTitle("ИИ-Диджей")
+            .toolbar {
+                ToolbarItem(placement: .navigationBarTrailing) {
+                    Button {
+                        isSettingsShown = true
+                    } label: {
+                        Image(systemName: "gearshape")
+                    }
+                    .accessibilityLabel("Настройки")
+                }
+            }
+            .sheet(isPresented: $isSettingsShown) {
+                SettingsView()
+            }
+            .withMiniPlayer()
         }
         .errorAlert($model.errorMessage)
         .infoAlert($model.infoMessage)
     }
 
-    // MARK: Ввод запроса
+    // MARK: Ввод
+
+    private var modePicker: some View {
+        Picker("Режим", selection: $model.mode) {
+            ForEach(AIDJViewModel.Mode.allCases) { mode in
+                Text(mode.title).tag(mode)
+            }
+        }
+        .pickerStyle(.segmented)
+    }
 
     private var requestField: some View {
-        TextField("Например: спокойный вечер под дождь", text: $model.requestText, axis: .vertical)
-            .lineLimit(1...4)
-            .textFieldStyle(.roundedBorder)
+        VStack(alignment: .leading, spacing: 6) {
+            Text(model.mode == .fromLibrary
+                 ? "Что подобрать из твоей медиатеки?"
+                 : "Какой плейлист придумать?")
+                .font(.subheadline)
+                .foregroundStyle(.secondary)
+
+            TextField("Например: спокойный вечер под дождь", text: $model.requestText, axis: .vertical)
+                .lineLimit(1...4)
+                .textFieldStyle(.roundedBorder)
+        }
     }
 
     private var suggestionChips: some View {
@@ -56,105 +93,106 @@ struct AIDJView: View {
         }
     }
 
-    // MARK: Источник треков
-
-    private var sourceMenu: some View {
-        Menu {
-            Button("Сохранённые треки") { model.setSource(.saved) }
-            Button("Топ треков") { model.setSource(.top) }
-
-            Section("Плейлисты") {
-                if model.playlists.isEmpty {
-                    Button(model.isPlaylistsLoading ? "Загрузка…" : "Плейлистов нет") {}
-                        .disabled(true)
-                }
-                ForEach(model.playlists) { playlist in
-                    Button(playlist.name) {
-                        model.setSource(.playlist(id: playlist.id, name: playlist.name))
-                    }
-                }
+    private var countSlider: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            HStack {
+                Text("Сколько треков")
+                    .font(.subheadline)
+                Spacer()
+                Text("\(Int(model.trackCount))")
+                    .font(.subheadline.monospacedDigit().weight(.semibold))
+                    .foregroundStyle(Theme.accent)
             }
-        } label: {
-            HStack(spacing: 8) {
-                Image(systemName: "square.stack.3d.up.fill")
-                Text("Источник: \(model.source.displayName)")
-                    .lineLimit(1)
-                Image(systemName: "chevron.down")
-                    .font(.caption2)
-            }
-            .font(.subheadline)
-            .padding(.horizontal, 12)
-            .padding(.vertical, 8)
-            .background(Color.white.opacity(0.08), in: Capsule())
+            Slider(value: $model.trackCount, in: 5...25, step: 1)
+                .tint(Theme.accent)
         }
-        .onAppear { model.loadPlaylistsIfNeeded() }
     }
-
-    // MARK: Запуск подбора
 
     private var runButton: some View {
         Button {
             model.run()
         } label: {
             HStack(spacing: 8) {
-                if model.phase == .loadingLibrary || model.phase == .askingAI {
+                if model.isBusy {
                     ProgressView()
                         .controlSize(.small)
                         .tint(.white)
-                    Text(model.phase == .loadingLibrary ? "Готовим медиатеку…" : "ИИ выбирает треки…")
+                    Text(model.phase == .searching ? "Ищем треки…" : "ИИ думает…")
                 } else {
                     Image(systemName: "sparkles")
-                    Text("Подобрать треки")
+                    Text(model.mode == .fromLibrary ? "Собрать микс" : "Придумать и включить")
                 }
             }
             .frame(maxWidth: .infinity)
         }
         .buttonStyle(.borderedProminent)
-        .disabled(model.phase == .loadingLibrary || model.phase == .askingAI)
+        .disabled(model.isBusy)
+    }
+
+    private var statusSection: some View {
+        HStack(spacing: 10) {
+            ProgressView()
+            Text(model.statusLine)
+                .font(.footnote)
+                .foregroundStyle(.secondary)
+        }
+        .padding(12)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(Color.white.opacity(0.06), in: RoundedRectangle(cornerRadius: 12))
     }
 
     // MARK: Результат
 
     private var resultSection: some View {
         VStack(alignment: .leading, spacing: 14) {
-            if !model.resultComment.isEmpty {
-                VStack(alignment: .leading, spacing: 6) {
-                    Text("«\(model.resultComment)»")
-                        .font(.subheadline)
-
-                    HStack {
-                        Text(model.resultProvider)
-                        if model.ignoredSuggestions > 0 {
-                            Text("· отброшено неверных ID: \(model.ignoredSuggestions)")
-                        }
-                    }
-                    .font(.caption2)
-                    .foregroundStyle(.secondary)
-                }
-                .padding(12)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .background(Color.white.opacity(0.06), in: RoundedRectangle(cornerRadius: 12))
-            }
-
+            summaryCard
             resultActions
 
             VStack(spacing: 10) {
-                ForEach(Array(model.resultTracks.enumerated()), id: \.offset) { index, track in
+                ForEach(Array(model.resultTracks.enumerated()), id: \.element.videoId) { index, track in
                     TrackRow(index: index + 1, track: track)
                 }
+            }
+
+            if model.missedCount > 0 {
+                Text("Не нашлось в YouTube: \(model.missedCount) из \(model.requestedCount)")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
             }
         }
     }
 
+    private var summaryCard: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            if !model.resultComment.isEmpty {
+                Text("«\(model.resultComment)»")
+                    .font(.subheadline)
+            }
+            Text(model.resultProvider)
+                .font(.caption2)
+                .foregroundStyle(.secondary)
+        }
+        .padding(12)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(Color.white.opacity(0.06), in: RoundedRectangle(cornerRadius: 12))
+    }
+
     private var resultActions: some View {
         HStack(spacing: 12) {
-            Button {
-                model.playResult()
-            } label: {
-                Label("Слушать", systemImage: "play.fill")
+            if model.mode == .fromLibrary {
+                Button {
+                    model.playResult()
+                } label: {
+                    Label("Слушать", systemImage: "play.fill")
+                        .frame(maxWidth: .infinity)
+                }
+                .buttonStyle(.borderedProminent)
+            } else {
+                Label("Играет очередь", systemImage: "speaker.wave.2.fill")
+                    .font(.footnote.weight(.medium))
+                    .foregroundStyle(Theme.accent)
                     .frame(maxWidth: .infinity)
             }
-            .buttonStyle(.borderedProminent)
 
             Button {
                 model.saveResultToPlaylist()
@@ -164,6 +202,5 @@ struct AIDJView: View {
             }
             .buttonStyle(.bordered)
         }
-        .disabled(model.isBusy)
     }
 }

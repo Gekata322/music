@@ -2,226 +2,221 @@
 //  PlayerView.swift
 //  Music
 //
-//  Таб «Плеер»: текущий трек Spotify Connect, прогресс и управление
-//  (предыдущий / play-pause / следующий) + выбор устройства Spotify Connect.
-//  Звук играет в приложении Spotify — этот экран является пультом.
+//  Полноэкранный плеер: обложка, перемотка, управление и очередь.
+//  Звук играет прямо в приложении через AVPlayer (AudioPlayerService).
 //
 
 import SwiftUI
 
 struct PlayerView: View {
-    @StateObject private var model = PlayerViewModel()
-    @State private var isDeviceSheetShown = false
+    @ObservedObject private var player = AppServices.shared.player
+    @Environment(\.dismiss) private var dismiss
+
+    @State private var isSeekEditing = false
+    @State private var seekPreview: Double = 0
 
     var body: some View {
-        NavigationStack {
-            Group {
-                if let track = model.track {
-                    playerContent(track)
-                } else {
-                    emptyState
-                }
-            }
-            .navigationTitle("Плеер")
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .navigationBarTrailing) {
-                    deviceButton
-                }
-            }
-            .sheet(isPresented: $isDeviceSheetShown) {
-                DeviceSelectionSheet(model: model)
-            }
-        }
-        .onAppear { model.startObserving() }
-        .onDisappear { model.stopObserving() }
-        .errorAlert($model.errorMessage)
-    }
+        VStack(spacing: 0) {
+            header
+            Spacer(minLength: 8)
 
-    // MARK: Текущий трек
-
-    private func playerContent(_ track: SpotifyTrack) -> some View {
-        VStack(spacing: 22) {
-            TrackCover(url: track.coverURL, size: 280)
-                .shadow(color: .black.opacity(0.6), radius: 16)
-
-            VStack(spacing: 6) {
-                Text(track.name)
-                    .font(.title2.bold())
-                    .lineLimit(2)
-                    .multilineTextAlignment(.center)
-
-                Text(track.artistNames)
-                    .font(.subheadline)
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
+            if let track = player.currentTrack {
+                artwork(for: track)
+                trackInfo(for: track)
+            } else {
+                emptyArtwork
             }
 
-            VStack(spacing: 6) {
-                GeometryReader { proxy in
-                    ZStack(alignment: .leading) {
-                        Capsule()
-                            .fill(Color.white.opacity(0.15))
-                        Capsule()
-                            .fill(Theme.accent)
-                            .frame(width: proxy.size.width * model.progress)
-                    }
-                }
-                .frame(height: 6)
-
-                HStack {
-                    Text(model.formattedPosition)
-                    Spacer()
-                    Text(model.formattedDuration)
-                }
-                .font(.caption.monospacedDigit())
-                .foregroundStyle(.secondary)
-            }
-            .padding(.horizontal, 4)
-
+            seekSection
             controls
 
-            if !model.isPremium {
-                Label("Управление воспроизведением требует Spotify Premium", systemImage: "info.circle")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .multilineTextAlignment(.center)
-            }
-
             Spacer(minLength: 0)
+
+            if player.queue.count > 1 {
+                queueSection
+            }
         }
-        .padding(24)
+        .padding(.horizontal, 20)
+        .padding(.bottom, 12)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background(Color(.systemBackground).ignoresSafeArea())
+        .errorAlert($player.playbackError)
     }
 
+    // MARK: Шапка
+
+    private var header: some View {
+        VStack(spacing: 10) {
+            Capsule()
+                .fill(Color.white.opacity(0.3))
+                .frame(width: 40, height: 5)
+                .padding(.top, 8)
+
+            HStack {
+                Button {
+                    dismiss()
+                } label: {
+                    Image(systemName: "chevron.down")
+                        .font(.title3.weight(.semibold))
+                }
+                Spacer()
+                Text("Играет сейчас")
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+                Spacer()
+                Color.clear.frame(width: 24, height: 24)
+            }
+        }
+    }
+
+    // MARK: Обложка и названия
+
+    private func artwork(for track: Track) -> some View {
+        TrackCover(url: track.thumbnailURL.flatMap(URL.init(string:)), size: 300)
+            .shadow(color: .black.opacity(0.5), radius: 18, y: 8)
+            .padding(.vertical, 16)
+    }
+
+    private var emptyArtwork: some View {
+        ZStack {
+            RoundedRectangle(cornerRadius: 16)
+                .fill(Color.white.opacity(0.06))
+                .frame(width: 300, height: 300)
+            Image(systemName: "music.note")
+                .font(.system(size: 64))
+                .foregroundStyle(.secondary)
+        }
+        .padding(.vertical, 16)
+    }
+
+    private func trackInfo(for track: Track) -> some View {
+        VStack(spacing: 6) {
+            Text(track.title)
+                .font(.title2.bold())
+                .lineLimit(2)
+                .multilineTextAlignment(.center)
+            Text(track.artist.isEmpty ? "YouTube" : track.artist)
+                .font(.subheadline)
+                .foregroundStyle(.secondary)
+                .lineLimit(1)
+        }
+        .padding(.horizontal, 8)
+    }
+
+    // MARK: Перемотка
+
+    private var seekSection: some View {
+        VStack(spacing: 4) {
+            Slider(
+                value: Binding(
+                    get: { isSeekEditing ? seekPreview : player.currentTime },
+                    set: { newValue in
+                        isSeekEditing = true
+                        seekPreview = newValue
+                    }
+                ),
+                in: 0...max(player.duration, 1)
+            ) { editing in
+                if !editing {
+                    player.seek(to: seekPreview)
+                    isSeekEditing = false
+                }
+            }
+            .tint(Theme.accent)
+
+            HStack {
+                Text(player.currentTime.clockString)
+                Spacer()
+                Text(player.duration.clockString)
+            }
+            .font(.caption.monospacedDigit())
+            .foregroundStyle(.secondary)
+        }
+        .padding(.top, 10)
+    }
+
+    // MARK: Управление
+
     private var controls: some View {
-        HStack(spacing: 40) {
+        HStack(spacing: 44) {
             Button {
-                model.previous()
+                player.playPreviousTrack()
             } label: {
                 Image(systemName: "backward.fill")
                     .font(.title2)
             }
-            .disabled(model.isBusy)
 
             Button {
-                model.togglePlayPause()
+                player.togglePlayPause()
             } label: {
                 ZStack {
-                    Image(systemName: model.isPlaying ? "pause.circle.fill" : "play.circle.fill")
-                        .font(.system(size: 68))
+                    Image(systemName: player.isPlaying ? "pause.circle.fill" : "play.circle.fill")
+                        .font(.system(size: 74))
                         .foregroundStyle(Theme.accent)
-                    if model.isBusy {
+                    if player.isResolving || (player.isBuffering && !player.isPlaying) {
                         ProgressView()
                             .controlSize(.large)
                             .tint(.white)
                     }
                 }
             }
-            .disabled(model.isBusy)
 
             Button {
-                model.next()
+                player.playNextTrack()
             } label: {
                 Image(systemName: "forward.fill")
                     .font(.title2)
             }
-            .disabled(model.isBusy)
+            .disabled(player.queueIndex + 1 >= player.queue.count)
         }
         .buttonStyle(.plain)
+        .padding(.top, 14)
     }
 
-    private var emptyState: some View {
-        VStack(spacing: 16) {
-            Image(systemName: "music.note")
-                .font(.system(size: 56))
+    // MARK: Очередь
+
+    private var queueSection: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text("Очередь (\(player.queue.count))")
+                .font(.footnote.weight(.semibold))
                 .foregroundStyle(.secondary)
 
-            Text("Ничего не играет")
-                .font(.title3.weight(.semibold))
-
-            Text("Запусти Spotify на любом устройстве или подбери треки во вкладке «ИИ-Диджей».")
-                .font(.subheadline)
-                .foregroundStyle(.secondary)
-                .multilineTextAlignment(.center)
-        }
-        .padding(32)
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
-    }
-
-    private var deviceButton: some View {
-        Button {
-            model.refreshDevices()
-            isDeviceSheetShown = true
-        } label: {
-            HStack(spacing: 6) {
-                Image(systemName: "hifispeaker.2.fill")
-                Text(model.deviceName ?? "Устройство")
-                    .lineLimit(1)
-            }
-            .font(.footnote.weight(.medium))
-        }
-    }
-}
-
-// MARK: - Выбор устройства Spotify Connect
-
-struct DeviceSelectionSheet: View {
-    @ObservedObject var model: PlayerViewModel
-    @Environment(\.dismiss) private var dismiss
-
-    var body: some View {
-        NavigationStack {
-            List {
-                if model.devices.isEmpty {
-                    Text("Устройства не найдены. Открой приложение Spotify на телефоне, компьютере или колонке — они появятся здесь.")
-                        .foregroundStyle(.secondary)
-                } else {
-                    ForEach(model.devices) { device in
+            ScrollView {
+                LazyVStack(alignment: .leading, spacing: 2) {
+                    ForEach(Array(player.queue.enumerated()), id: \.element.videoId) { index, track in
                         Button {
-                            model.select(device: device)
-                            dismiss()
+                            player.play(tracks: player.queue, startingAt: index)
                         } label: {
-                            HStack {
-                                VStack(alignment: .leading, spacing: 2) {
-                                    Text(device.name)
-                                    Text(Self.deviceTypeLabel(device.type))
-                                        .font(.caption)
+                            HStack(spacing: 10) {
+                                Text("\(index + 1)")
+                                    .font(.caption.monospacedDigit())
+                                    .foregroundStyle(.secondary)
+                                    .frame(width: 20)
+                                VStack(alignment: .leading, spacing: 1) {
+                                    Text(track.title)
+                                        .font(.footnote)
+                                        .lineLimit(1)
+                                        .foregroundStyle(index == player.queueIndex ? Theme.accent : Color.primary)
+                                    Text(track.artist)
+                                        .font(.caption2)
                                         .foregroundStyle(.secondary)
+                                        .lineLimit(1)
                                 }
                                 Spacer()
-                                if device.id == model.selectedDeviceID {
-                                    Image(systemName: "checkmark")
+                                if index == player.queueIndex {
+                                    Image(systemName: "speaker.wave.2.fill")
+                                        .font(.caption2)
                                         .foregroundStyle(Theme.accent)
                                 }
                             }
+                            .padding(.vertical, 4)
                         }
                         .buttonStyle(.plain)
                     }
                 }
             }
-            .navigationTitle("Устройства Spotify")
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .confirmationAction) {
-                    Button("Готово") { dismiss() }
-                }
-            }
+            .frame(maxHeight: 190)
         }
-        .presentationDetents([.medium])
-        .errorAlert($model.errorMessage)
-    }
-
-    /// Человекочитаемое имя типа устройства ("Computer" -> "Компьютер").
-    private static func deviceTypeLabel(_ type: String) -> String {
-        switch type {
-        case "Computer": return "Компьютер"
-        case "Smartphone": return "Телефон"
-        case "Tablet": return "Планшет"
-        case "Speaker": return "Колонка"
-        case "TV": return "ТВ"
-        case "CastAudio": return "Chromecast"
-        case "Webcast": return "Веб-плеер"
-        default: return type
-        }
+        .padding(.top, 6)
     }
 }

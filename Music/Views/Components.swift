@@ -2,7 +2,8 @@
 //  Components.swift
 //  Music
 //
-//  Общие элементы интерфейса: тема, обложка, строка трека, алерты.
+//  Общие элементы интерфейса: тема, обложка, строка трека,
+//  пустые состояния, алерты.
 //
 
 import SwiftUI
@@ -10,8 +11,8 @@ import SwiftUI
 // MARK: - Тема
 
 enum Theme {
-    /// Зелёный акцент в духе Spotify.
-    static let accent = Color(red: 0.114, green: 0.749, blue: 0.329)
+    /// Красный акцент в духе YouTube.
+    static let accent = Color(red: 0.968, green: 0.227, blue: 0.227)
 }
 
 // MARK: - Обложка
@@ -50,14 +51,12 @@ struct TrackCover: View {
 
 struct TrackRow: View {
     var index: Int?
-    let track: SpotifyTrack
-    var subtitle: String?
-
-    init(index: Int? = nil, track: SpotifyTrack, subtitle: String? = nil) {
-        self.index = index
-        self.track = track
-        self.subtitle = subtitle
-    }
+    let track: Track
+    var subtitle: String? = nil
+    /// Подсвечивает строку играющего трека.
+    var isCurrent = false
+    /// Показывает звёздочку «в избранном».
+    var showsFavoriteBadge = false
 
     var body: some View {
         HStack(spacing: 12) {
@@ -68,19 +67,26 @@ struct TrackRow: View {
                     .frame(width: 22)
             }
 
-            TrackCover(url: track.coverURL)
+            TrackCover(url: track.thumbnailURL.flatMap(URL.init(string:)))
 
             VStack(alignment: .leading, spacing: 3) {
-                Text(track.name)
+                Text(track.title)
                     .font(.body)
-                    .lineLimit(1)
-                Text(subtitle ?? track.artistNames)
+                    .lineLimit(2)
+                    .foregroundStyle(isCurrent ? Theme.accent : Color.primary)
+                Text(subtitle ?? track.artist)
                     .font(.subheadline)
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
             }
 
             Spacer(minLength: 0)
+
+            if showsFavoriteBadge {
+                Image(systemName: "star.fill")
+                    .font(.caption)
+                    .foregroundStyle(Theme.accent)
+            }
         }
         .padding(.vertical, 2)
     }
@@ -88,14 +94,15 @@ struct TrackRow: View {
 
 // MARK: - Пустое состояние
 
-/// Заглушка для пустых списков (аналог ContentUnavailableView для iOS 16).
+/// Заглушка для пустых списков.
 struct EmptyStateView: View {
+    var systemImage = "tray"
     let title: String
     let message: String
 
     var body: some View {
         VStack(spacing: 10) {
-            Image(systemName: "tray")
+            Image(systemName: systemImage)
                 .font(.system(size: 40))
                 .foregroundStyle(.secondary)
             Text(title)

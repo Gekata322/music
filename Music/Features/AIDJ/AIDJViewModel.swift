@@ -2,57 +2,52 @@
 //  AIDJViewModel.swift
 //  Music
 //
-//  ViewModel таба «ИИ-Диджей»: источник треков (медиатека / топ / плейлист),
-//  текстовый запрос, вызов AIDJService и действия с результатом
-//  (воспроизвести подборку через Spotify Connect / сохранить как плейлист).
+//  ViewModel таба «ИИ-Диджей». Два режима:
+//    - из медиатеки: ИИ выбирает треки из избранного и истории пользователя;
+//    - генерация: ИИ возвращает список «исполнитель — трек», приложение
+//      само находит каждый трек поиском YouTube и запускает очередь.
 //
 
 import Foundation
 
-// MARK: - Источник треков для ИИ
-
-enum AIDJSource: Hashable {
-    case saved
-    case top
-    case playlist(id: String, name: String)
-
-    var displayName: String {
-        switch self {
-        case .saved: return "Сохранённые треки"
-        case .top: return "Топ треков"
-        case .playlist(_, let name): return "Плейлист «\(name)»"
-        }
-    }
-}
-
-// MARK: - ViewModel
-
 @MainActor
 final class AIDJViewModel: ObservableObject {
 
-    /// Фазы работы: готовим библиотеку -> спрашиваем ИИ -> показываем результат.
+    enum Mode: String, CaseIterable, Identifiable {
+        case fromLibrary
+        case generated
+
+        var id: String { rawValue }
+
+        var title: String {
+            switch self {
+            case .fromLibrary: return "Из медиатеки"
+            case .generated: return "Сгенерировать"
+            }
+        }
+    }
+
     enum Phase: Equatable {
         case idle
-        case loadingLibrary
-        case askingAI
+        case thinking      // ИИ обдумывает подбор
+        case searching     // ищем треки в YouTube (режим генерации)
         case ready
     }
 
     // MARK: Состояние для UI
 
+    @Published var mode: Mode = .fromLibrary
     @Published var requestText = ""
-    @Published private(set) var source: AIDJSource = .saved
-    @Published private(set) var phase: Phase = .idle
+    @Published var trackCount: Double = 12
 
-    @Published private(set) var resultTracks: [SpotifyTrack] = []
+    @Published private(set) var phase: Phase = .idle
+    @Published private(set) var statusLine = ""
+    @Published private(set) var resultTracks: [Track] = []
     @Published private(set) var resultComment = ""
     @Published private(set) var resultProvider = ""
-    @Published private(set) var ignoredSuggestions = 0
+    @Published private(set) var requestedCount = 0
+    @Published private(set) var missedCount = 0
 
-    @Published private(set) var playlists: [SpotifyPlaylist] = []
-    @Published private(set) var isPlaylistsLoading = false
-
-    @Published private(set) var isBusy = false      // воспроизведение / создание плейлиста
     @Published var errorMessage: String?
     @Published var infoMessage: String?
 
@@ -61,56 +56,55 @@ final class AIDJViewModel: ObservableObject {
         "Энергичная тренировка",
         "Спокойный вечер с книгой",
         "Дождь за окном и кофе",
-        "Часовая поездка за город",
+        "Дорога на работу",
         "Что-то редкое и новое",
         "Музыка для концентрации"
     ]
 
-    private let api = AppServices.shared.apiService
     private let ai = AppServices.shared.aiService
+    private let youTube = AppServices.shared.youTube
+    private let library = AppServices.shared.library
+    private let player = AppServices.shared.player
 
-    /// Кэш библиотек по источникам, чтобы не перекачивать одни и те же треки.
-    private var libraryCache: [AIDJSource: [SpotifyTrack]] = [:]
+    var isBusy: Bool { phase == .thinking || phase == .searching }
 
-    // MARK: Источник и плейлисты
+    // MARK: Запуск
 
-    func setSource(_ newSource: AIDJSource) {
-        source = newSource
-    }
-
-    func loadPlaylistsIfNeeded() {
-        guard playlists.isEmpty, !isPlaylistsLoading else { return }
-        isPlaylistsLoading = true
-        Task { @MainActor in
-            defer { isPlaylistsLoading = false }
-            do {
-                playlists = try await api.fetchPlaylists().items
-            } catch {
-                errorMessage = error.userMessage
-            }
+    func run() {
+        guard !isBusy else { return }
+        switch mode {
+        case .fromLibrary:
+            runLibraryMix()
+        case .generated:
+            runGeneratedPlaylist()
         }
     }
 
-    // MARK: Подбор
+    // MARK: Режим «Из медиатеки»
 
-    func run() {
-        guard phase == .idle || phase == .ready else { return }
+    private func runLibraryMix() {
+        let candidates = mergedLibraryCandidates()
+        guard candidates.count >= 5 else {
+            errorMessage = "В медиатеке слишком мало треков. Добавь избранное (звёздочка) или послушай что-нибудь — и попробуй снова."
+            return
+        }
+        let limit = Int(trackCount)
         Task { @MainActor in
-            phase = .loadingLibrary
+            phase = .thinking
+            statusLine = "ИИ выбирает треки из \(candidates.count) твоих…"
             do {
-                let tracks = try await library(for: source)
-                phase = .askingAI
-                let result = try await ai.selectTracks(from: tracks, userRequest: requestText)
-
-                // Сопоставляем ID с объектами треков, сохраняя порядок от ИИ
-                var byID: [String: SpotifyTrack] = [:]
-                for track in tracks {
-                    byID[track.bareSpotifyID] = track
+                let result = try await ai.selectTracksFromLibrary(candidates,
+                                                                  userRequest: requestText,
+                                                                  limit: limit)
+                var byId: [String: Track] = [:]
+                for track in candidates {
+                    byId[track.videoId] = track
                 }
-                resultTracks = result.trackIDs.compactMap { byID[$0] }
+                resultTracks = result.trackIDs.compactMap { byId[$0] }
                 resultComment = result.comment
                 resultProvider = "\(result.provider.displayName) · \(result.model)"
-                ignoredSuggestions = result.ignoredSuggestions
+                requestedCount = resultTracks.count
+                missedCount = result.ignoredSuggestions
                 phase = .ready
             } catch {
                 errorMessage = error.userMessage
@@ -119,63 +113,83 @@ final class AIDJViewModel: ObservableObject {
         }
     }
 
-    private func library(for source: AIDJSource) async throws -> [SpotifyTrack] {
-        if let cached = libraryCache[source] { return cached }
-
-        let tracks: [SpotifyTrack]
-        switch source {
-        case .saved:
-            tracks = try await api.fetchAllSavedTracks()
-        case .top:
-            tracks = try await api.fetchTopTracks(limit: 50).items
-        case .playlist(let id, _):
-            tracks = try await api.fetchAllPlaylistTracks(playlistID: id)
+    /// Избранное + история без дубликатов (для промпта ИИ).
+    private func mergedLibraryCandidates() -> [Track] {
+        var seen = Set<String>()
+        var merged: [Track] = []
+        for track in library.favorites + library.history {
+            if seen.insert(track.videoId).inserted {
+                merged.append(track)
+            }
         }
+        return Array(merged.prefix(400))
+    }
 
-        libraryCache[source] = tracks
-        return tracks
+    // MARK: Режим «Сгенерировать»
+
+    private func runGeneratedPlaylist() {
+        let count = Int(trackCount)
+        Task { @MainActor in
+            phase = .thinking
+            statusLine = "ИИ придумывает плейлист…"
+            do {
+                let generated = try await ai.generatePlaylist(userRequest: requestText, trackCount: count)
+                phase = .searching
+
+                var found: [Track] = []
+                var missed = 0
+                let total = generated.tracks.count
+                for (index, suggestion) in generated.tracks.enumerated() {
+                    statusLine = "Ищем \(index + 1)/\(total): \(suggestion.artist) — \(suggestion.title)"
+                    do {
+                        let results = try await youTube.search("\(suggestion.artist) \(suggestion.title)")
+                        if let best = results.first {
+                            found.append(best)
+                        } else {
+                            missed += 1
+                        }
+                    } catch {
+                        missed += 1
+                    }
+                }
+
+                resultTracks = found
+                resultComment = generated.comment
+                resultProvider = "\(generated.provider.displayName) · \(generated.model)"
+                requestedCount = total
+                missedCount = missed
+
+                guard !found.isEmpty else {
+                    phase = .idle
+                    errorMessage = "Ни один трек не нашёлся в YouTube. Попробуй переформулировать запрос или проверь зеркала в Настройках."
+                    return
+                }
+
+                // Требование режима: сразу запускаем очередь воспроизведения.
+                player.play(tracks: found, startingAt: 0)
+                phase = .ready
+            } catch {
+                errorMessage = error.userMessage
+                phase = .idle
+            }
+        }
     }
 
     // MARK: Действия с результатом
 
-    /// Играет подборку через Spotify Connect (нужен Premium).
     func playResult() {
         guard phase == .ready, !resultTracks.isEmpty else { return }
-        perform {
-            _ = try await self.api.resolveActiveDeviceID()
-            try await self.api.startPlayback(trackURIs: self.resultTracks.map(\.uri))
-            self.infoMessage = "Подборка играет в Spotify."
-        }
+        player.play(tracks: resultTracks, startingAt: 0)
+        infoMessage = "Микс ИИ запущен."
     }
 
-    /// Сохраняет подборку как новый приватный плейлист.
     func saveResultToPlaylist() {
         guard phase == .ready, !resultTracks.isEmpty else { return }
-        let trimmedRequest = requestText.trimmingCharacters(in: .whitespaces)
-        let name = trimmedRequest.isEmpty
-            ? "ИИ-Диджей"
-            : "ИИ-Диджей — \(String(trimmedRequest.prefix(40)))"
-        let description = resultComment
-        perform {
-            let playlist = try await self.api.createPlaylistWithTracks(
-                name: name,
-                description: description,
-                trackURIs: self.resultTracks.map(\.uri)
-            )
-            self.infoMessage = "Плейлист «\(playlist.name)» создан в твоём Spotify."
-        }
-    }
-
-    private func perform(_ action: @escaping () async throws -> Void) {
-        guard !isBusy else { return }
-        Task { @MainActor in
-            isBusy = true
-            defer { isBusy = false }
-            do {
-                try await action()
-            } catch {
-                errorMessage = error.userMessage
-            }
-        }
+        let trimmed = requestText.trimmingCharacters(in: .whitespacesAndNewlines)
+        let name = trimmed.isEmpty
+            ? "Микс ИИ"
+            : "ИИ — \(String(trimmed.prefix(40)))"
+        library.createPlaylist(name: name, tracks: resultTracks)
+        infoMessage = "Плейлист «\(name)» сохранён в медиатеке."
     }
 }
