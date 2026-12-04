@@ -167,7 +167,7 @@ extension SpotifyTrack {
     }
 
     var coverURL: URL? {
-        album.images?.first { $0.url.hasPrefix("https") }?.url
+        album?.images?.first(where: { $0.url.hasPrefix("https") })?.url
             .flatMap(URL.init(string:))
     }
 }
