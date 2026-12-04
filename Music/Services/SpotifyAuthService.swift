@@ -266,6 +266,15 @@ final class SpotifyAuthService: NSObject, ObservableObject {
         return try await refreshAccessToken()
     }
 
+    /// Принудительно обновляет access token (SpotifyAPIService вызывает это при 401).
+    func forceTokenRefresh() async throws -> String {
+        cachedAccessToken = nil
+        cachedTokenExpiry = nil
+        keychain.removeValue(forKey: KeychainKey.accessToken)
+        keychain.removeValue(forKey: KeychainKey.tokenExpiry)
+        return try await getValidAccessToken()
+    }
+
     /// Добавляет Bearer-заголовок к запросу. Используется SpotifyAPIService (Шаг 3).
     func authorizedRequest(_ request: URLRequest) async throws -> URLRequest {
         var request = request

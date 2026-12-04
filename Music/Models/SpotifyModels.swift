@@ -99,6 +99,11 @@ struct SpotifyPage<Item: Codable & Hashable>: Codable, Hashable {
     let next: String?
 }
 
+/// Обёртка ответа GET /v1/search: корневой объект содержит страницу в поле "tracks".
+struct SpotifySearchResponse: Codable, Hashable {
+    let tracks: SpotifyPage<SpotifyTrack>
+}
+
 // MARK: - Артисты, альбомы, треки
 
 struct SpotifyArtist: Codable, Hashable, Identifiable {
@@ -115,6 +120,19 @@ struct SpotifyAlbum: Codable, Hashable {
     enum CodingKeys: String, CodingKey {
         case id, name, images
         case releaseDate = "release_date"
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        id = try container.decodeIfPresent(String.self, forKey: .id)
+        name = try container.decode(String.self, forKey: .name)
+        // В выдаче API встречается "images": [null] — декодируем толерантно и фильтруем.
+        if let rawImages = try? container.decode([SpotifyImage?].self, forKey: .images) {
+            images = rawImages.compactMap { $0 }
+        } else {
+            images = nil
+        }
+        releaseDate = try container.decodeIfPresent(String.self, forKey: .releaseDate)
     }
 }
 
@@ -159,14 +177,16 @@ extension SpotifyTrack {
 /// Элемент выдачи GET /v1/me/tracks: {"added_at": ..., "track": {...}}
 struct SavedTrack: Codable, Hashable, Identifiable {
     let addedAt: String?
-    let track: SpotifyTrack
+    /// Spotify иногда возвращает здесь null (трек удалён из каталога) —
+    /// сервис фильтрует такие элементы через compactMap.
+    let track: SpotifyTrack?
 
     enum CodingKeys: String, CodingKey {
         case addedAt = "added_at"
         case track
     }
 
-    var id: String { track.stableID }
+    var id: String { track?.stableID ?? addedAt ?? "unknown" }
 }
 
 // MARK: - Плейлисты
@@ -184,6 +204,22 @@ struct SpotifyPlaylist: Codable, Hashable, Identifiable {
     enum CodingKeys: String, CodingKey {
         case id, name, description, images, owner, tracks
         case isPublic = "public"
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        id = try container.decode(String.self, forKey: .id)
+        name = try container.decode(String.self, forKey: .name)
+        description = try container.decodeIfPresent(String.self, forKey: .description)
+        // В выдаче API встречается "images": [null] — декодируем толерантно и фильтруем.
+        if let rawImages = try? container.decode([SpotifyImage?].self, forKey: .images) {
+            images = rawImages.compactMap { $0 }
+        } else {
+            images = nil
+        }
+        isPublic = try container.decodeIfPresent(Bool.self, forKey: .isPublic)
+        owner = try container.decodeIfPresent(SpotifyUserRef.self, forKey: .owner)
+        tracks = try container.decodeIfPresent(PlaylistTracksRef.self, forKey: .tracks)
     }
 }
 
