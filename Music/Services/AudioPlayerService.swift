@@ -441,8 +441,8 @@ final class AudioPlayerService: NSObject, ObservableObject {
             info[MPMediaItemPropertyPlaybackDuration] = duration
             info[MPNowPlayingInfoPropertyElapsedPlaybackTime] = currentTime
             info[MPNowPlayingInfoPropertyPlaybackRate] = isPlaying ? 1.0 : 0.0
-            info[MPNowPlayingInfoPropertyQueueCount] = queue.count
-            info[MPNowPlayingInfoPropertyQueueIndex] = queueIndex + 1
+            //info[MPNowPlayingInfoPropertyQueueCount] = queue.count
+            //info[MPNowPlayingInfoPropertyQueueIndex] = queueIndex + 1
             if let artwork {
                 info[MPMediaItemPropertyArtwork] = artwork
             }
