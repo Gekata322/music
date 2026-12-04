@@ -3,9 +3,8 @@
 //  Music
 //
 //  Аудио-движок на базе встроенного YouTube IFrame Player API (WKWebView):
-//    - воспроизведение по videoId через https://www.youtube.com с корректным Referer;
-//    - WKWebView не скрыт через isHidden (iOS WebKit не запускает медиа в hidden view);
-//    - таймаут загрузки 12 сек и автоматический переход к следующему треку;
+//    - загрузка плеера по настоящему HTTPS-адресу GitHub Pages для корректного Referer;
+//    - очередь воспроизведения с перемоткой и автопереходом;
 //    - фоновое воспроизведение (UIBackgroundModes: audio) + экран блокировки.
 //
 
@@ -48,6 +47,8 @@ final class AudioPlayerService: NSObject, ObservableObject, WKScriptMessageHandl
 
     private var areRemoteCommandsConfigured = false
 
+    private let playerPageURL = URL(string: "https://gekata322.github.io/music/player.html")!
+
     // MARK: Инициализация
 
     override init() {
@@ -65,7 +66,7 @@ final class AudioPlayerService: NSObject, ObservableObject, WKScriptMessageHandl
         self.historyRecorder = historyRecorder
     }
 
-    // MARK: Настройка WKWebView (не hidden, за пределами экрана)
+    // MARK: Настройка WKWebView (загрузка через GitHub Pages)
 
     private func setupWebView() {
         let contentController = WKUserContentController()
@@ -76,8 +77,6 @@ final class AudioPlayerService: NSObject, ObservableObject, WKScriptMessageHandl
         config.allowsInlineMediaPlayback = true
         config.mediaTypesRequiringUserActionForPlayback = []
 
-        // Важно: isHidden = false, иначе iOS WebKit замораживает загрузку и автоплей медиа.
-        // Размещаем фрейм 320x180 за пределами видимой области экрана.
         let wv = WKWebView(frame: CGRect(x: -500, y: -500, width: 320, height: 180), configuration: config)
         wv.navigationDelegate = self
         wv.isOpaque = false
@@ -86,7 +85,7 @@ final class AudioPlayerService: NSObject, ObservableObject, WKScriptMessageHandl
 
         attachWebViewToWindow(wv)
         self.webView = wv
-        loadPlayerHTML()
+        loadPlayerPage()
     }
 
     private func attachWebViewToWindow(_ wv: WKWebView) {
@@ -102,90 +101,10 @@ final class AudioPlayerService: NSObject, ObservableObject, WKScriptMessageHandl
         }
     }
 
-    private func loadPlayerHTML() {
-        let originURL = "https://www.youtube.com"
-        let html = """
-        <!DOCTYPE html>
-        <html>
-        <head>
-          <meta name="viewport" content="width=device-width, initial-scale=1.0">
-          <style>html, body { margin:0; padding:0; background:#000; overflow:hidden; }</style>
-        </head>
-        <body>
-          <div id="player"></div>
-          <script>
-            var player;
-            var apiLoaded = false;
-
-            function postMsg(obj) {
-              if (window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.ytBridge) {
-                window.webkit.messageHandlers.ytBridge.postMessage(obj);
-              }
-            }
-
-            var tag = document.createElement('script');
-            tag.src = "https://www.youtube.com/iframe_api";
-            tag.onerror = function() {
-              postMsg({ type: 'error', code: -2 });
-            };
-            var firstScriptTag = document.getElementsByTagName('script')[0];
-            firstScriptTag.parentNode.insertBefore(tag, firstScriptTag);
-
-            function onYouTubeIframeAPIReady() {
-              apiLoaded = true;
-              player = new YT.Player('player', {
-                height: '180',
-                width: '320',
-                playerVars: {
-                  'playsinline': 1,
-                  'autoplay': 1,
-                  'controls': 0,
-                  'rel': 0,
-                  'fs': 0,
-                  'modestbranding': 1,
-                  'origin': '\(originURL)'
-                },
-                events: {
-                  'onReady': function(e) {
-                    postMsg({ type: 'ready' });
-                  },
-                  'onStateChange': function(e) {
-                    var dur = player.getDuration ? player.getDuration() : 0;
-                    postMsg({ type: 'state', state: e.data, duration: dur || 0 });
-                  },
-                  'onError': function(e) {
-                    postMsg({ type: 'error', code: e.data });
-                  }
-                }
-              });
-            }
-
-            function loadTrack(id) {
-              if (player && player.loadVideoById) {
-                player.loadVideoById({ videoId: id, startSeconds: 0 });
-                setTimeout(function() {
-                  if (player && player.playVideo) player.playVideo();
-                }, 250);
-              }
-            }
-            function playTrack() { if (player && player.playVideo) player.playVideo(); }
-            function pauseTrack() { if (player && player.pauseVideo) player.pauseVideo(); }
-            function seekTrack(sec) { if (player && player.seekTo) player.seekTo(sec, true); }
-            function pollTime() {
-              if (player && player.getCurrentTime && player.getPlayerState) {
-                var st = player.getPlayerState();
-                if (st === 1) {
-                  var cur = player.getCurrentTime() || 0;
-                  var dur = player.getDuration() || 0;
-                  postMsg({ type: 'time', currentTime: cur, duration: dur });
-                }
-              }
-            }
-          </script>
-        </body>
-        </html>
-        """
-        webView?.loadHTMLString(html, baseURL: URL(string: originURL))
+    private func loadPlayerPage() {
+        var request = URLRequest(url: playerPageURL)
+        request.cachePolicy = .reloadIgnoringLocalCacheData
+        webView?.load(request)
     }
 
     // MARK: WKNavigationDelegate
@@ -198,7 +117,7 @@ final class AudioPlayerService: NSObject, ObservableObject, WKScriptMessageHandl
 
     nonisolated func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
         Task { @MainActor [weak self] in
-            self?.handleLoadFailure("Нет доступа к YouTube: \(error.localizedDescription)")
+            self?.handleLoadFailure("Не удалось открыть страницу плеера: \(error.localizedDescription)")
         }
     }
 
@@ -257,7 +176,7 @@ final class AudioPlayerService: NSObject, ObservableObject, WKScriptMessageHandl
                 isBuffering = false
                 updateNowPlayingElapsed()
                 playNextTrack()
-            case -1, 5: // UNSTARTED / CUED — подталкиваем запуск
+            case -1, 5: // UNSTARTED / CUED
                 evalJS("playTrack()")
             default:
                 break
@@ -282,10 +201,8 @@ final class AudioPlayerService: NSObject, ObservableObject, WKScriptMessageHandl
             isResolving = false
             isBuffering = false
             isPlaying = false
-            if code == -2 {
-                playbackError = "Не удалось загрузить скрипт YouTube. Проверь интернет или VPN."
-            } else if code == 101 || code == 150 || code == 152 {
-                playbackError = "Владелец запретил встраивание этого ролика (код \(code)). Выбери другую версию трека (Audio / Topic)."
+            if code == 101 || code == 150 || code == 152 {
+                playbackError = "Правообладатель запретил встраивание этого клипа (код \(code)). Попробуй аудио-версию (Audio / Topic)."
             } else {
                 playbackError = "Ошибка YouTube плеера (код \(code)). Попробуй другой трек."
             }
@@ -425,13 +342,12 @@ final class AudioPlayerService: NSObject, ObservableObject, WKScriptMessageHandl
             evalJS("loadTrack('\(sanitizeJS(track.videoId))')")
         } else {
             pendingVideoId = track.videoId
-            loadPlayerHTML()
+            loadPlayerPage()
         }
 
         startLoadTimeout(for: track.videoId)
     }
 
-    /// Если за 12 секунд трек не начал играть — снимаем бесконечный спиннер и показываем причину.
     private func startLoadTimeout(for videoId: String) {
         loadTimeoutTask?.cancel()
         loadTimeoutTask = Task { [weak self] in
@@ -441,9 +357,9 @@ final class AudioPlayerService: NSObject, ObservableObject, WKScriptMessageHandl
             self.isResolving = false
             self.isBuffering = false
             if !self.isPlayerReady {
-                self.playbackError = "YouTube IFrame API не ответил за 12 сек. Проверь подключение к интернету."
+                self.playbackError = "Страница плеера не ответила за 12 сек. Проверь GitHub Pages и интернет."
             } else {
-                self.playbackError = "Не удалось запустить трек за 12 сек. Попробуй другую версию трека (Audio / Topic)."
+                self.playbackError = "Не удалось запустить трек за 12 сек. Попробуй другую версию трека."
             }
         }
     }
