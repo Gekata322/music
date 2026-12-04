@@ -248,14 +248,18 @@ final class SpotifyAuthService: NSObject, ObservableObject {
             return token
         }
 
-        // 2. Кэш в Keychain (после перезапуска приложения)
+        // 2. Кэш в Keychain (после перезапуска приложения).
+        // ВАЖНО: TimeInterval(String) — failable-инициализатор, поэтому сначала
+        // распаковываем число, и только потом строим Date (она не-optional).
         if let token = keychain.string(forKey: KeychainKey.accessToken),
            let expiryString = keychain.string(forKey: KeychainKey.tokenExpiry),
-           let expiry = Date(timeIntervalSince1970: TimeInterval(expiryString)),
-           expiry.timeIntervalSince(now) > 60 {
-            cachedAccessToken = token
-            cachedTokenExpiry = expiry
-            return token
+           let expirySeconds = TimeInterval(expiryString) {
+            let expiry = Date(timeIntervalSince1970: expirySeconds)
+            if expiry.timeIntervalSince(now) > 60 {
+                cachedAccessToken = token
+                cachedTokenExpiry = expiry
+                return token
+            }
         }
 
         // 3. Обновление по refresh-токену
