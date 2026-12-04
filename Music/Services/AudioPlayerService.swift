@@ -3,7 +3,8 @@
 //  Music
 //
 //  Аудио-движок на базе встроенного YouTube IFrame Player API (WKWebView):
-//    - воспроизведение напрямую с YouTube по videoId без зеркал Piped/Invidious;
+//    - воспроизведение напрямую с YouTube по videoId через youtube-nocookie.com
+//      с корректным заголовком Referer (обход ошибки YouTube 152/153 в iOS WKWebView);
 //    - очередь воспроизведения с перемоткой и автопереходом;
 //    - фоновое воспроизведение (UIBackgroundModes: audio);
 //    - экран блокировки и гарнитура: MPNowPlayingInfoCenter + MPRemoteCommandCenter.
@@ -59,7 +60,6 @@ final class AudioPlayerService: NSObject, ObservableObject, WKScriptMessageHandl
         configureRemoteCommands()
     }
 
-    /// Сохраняем сигнатуру для совместимости с остальным кодом проекта.
     func configure(streamResolver: @escaping (String) async throws -> [URL],
                    historyRecorder: ((Track) -> Void)?) {
         self.streamResolver = streamResolver
@@ -77,8 +77,9 @@ final class AudioPlayerService: NSObject, ObservableObject, WKScriptMessageHandl
         config.allowsInlineMediaPlayback = true
         config.mediaTypesRequiringUserActionForPlayback = []
 
-        let wv = WKWebView(frame: CGRect(x: 0, y: 0, width: 1, height: 1), configuration: config)
+        let wv = WKWebView(frame: CGRect(x: 0, y: 0, width: 320, height: 180), configuration: config)
         wv.navigationDelegate = self
+        wv.customUserAgent = "Mozilla/5.0 (iPhone; CPU iPhone OS 18_2 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.2 Mobile/15E148 Safari/604.1"
         wv.isHidden = true
         wv.alpha = 0.01
 
@@ -101,11 +102,13 @@ final class AudioPlayerService: NSObject, ObservableObject, WKScriptMessageHandl
     }
 
     private func loadPlayerHTML() {
+        let embedOrigin = "https://www.youtube-nocookie.com"
         let html = """
         <!DOCTYPE html>
         <html>
         <head>
           <meta name="viewport" content="width=device-width, initial-scale=1.0">
+          <meta name="referrer" content="strict-origin-when-cross-origin">
           <style>html, body { margin:0; padding:0; background:#000; overflow:hidden; }</style>
         </head>
         <body>
@@ -120,15 +123,17 @@ final class AudioPlayerService: NSObject, ObservableObject, WKScriptMessageHandl
             }
             function onYouTubeIframeAPIReady() {
               player = new YT.Player('player', {
-                height: '1',
-                width: '1',
+                height: '180',
+                width: '320',
+                host: '\(embedOrigin)',
                 playerVars: {
                   'playsinline': 1,
                   'controls': 0,
                   'rel': 0,
                   'fs': 0,
                   'modestbranding': 1,
-                  'origin': 'https://www.youtube.com'
+                  'origin': '\(embedOrigin)',
+                  'widget_referrer': '\(embedOrigin)'
                 },
                 events: {
                   'onReady': function(e) {
@@ -163,7 +168,7 @@ final class AudioPlayerService: NSObject, ObservableObject, WKScriptMessageHandl
         </body>
         </html>
         """
-        webView?.loadHTMLString(html, baseURL: URL(string: "https://www.youtube.com"))
+        webView?.loadHTMLString(html, baseURL: URL(string: embedOrigin))
     }
 
     // MARK: WKScriptMessageHandler (события от YouTube)
@@ -229,10 +234,10 @@ final class AudioPlayerService: NSObject, ObservableObject, WKScriptMessageHandl
             isResolving = false
             isBuffering = false
             isPlaying = false
-            if code == 101 || code == 150 {
-                playbackError = "Владелец трека запретил воспроизведение во встроенном плеере (код \(code)). Выберите другую версию трека."
+            if code == 101 || code == 150 || code == 152 {
+                playbackError = "YouTube запретил встраивание этого клипа (код \(code)). Попробуй выбрать аудио-версию (Topic / Lyrics) этого трека."
             } else {
-                playbackError = "Ошибка YouTube плеера (код \(code)). Попробуйте другой трек или проверьте интернет."
+                playbackError = "Ошибка YouTube плеера (код \(code)). Попробуй другой трек или проверь интернет."
             }
 
         default:
