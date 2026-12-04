@@ -4,10 +4,6 @@
 //
 //  Контейнер зависимостей: единые экземпляры сервисов для всего приложения.
 //
-//  ВНИМАНИЕ: authService (Spotify) пока оставлен для старых экранов
-//  (онбординг/настройки), которые переписываются в следующем коммите,
-//  и будет удалён вместе с ними.
-//
 
 import Foundation
 
@@ -15,9 +11,6 @@ import Foundation
 final class AppServices {
 
     static let shared = AppServices()
-
-    /// ВРЕМЕННО: старая Spotify-авторизация — уходит в следующем коммите.
-    let authService = SpotifyAuthService()
 
     /// Поиск и аудиопотоки YouTube / YouTube Music (Piped / Invidious / Data API).
     let youTube = YouTubeMusicService()

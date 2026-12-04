@@ -2,18 +2,23 @@
 //  SettingsView.swift
 //  Music
 //
-//  Шаг 5: настройки (шестерёнка в табе «Медиатека»).
-//  Spotify: профиль, тип подписки, выход из аккаунта.
-//  ИИ-диджей: провайдер, API-ключ, base URL, модель, кнопка «Проверить».
-//  Ключи хранятся только в Keychain устройства.
+//  Настройки: источники музыки (зеркала Piped/Invidious, ключ YouTube Data API)
+//  и ИИ-диджей (провайдер, ключ, модель). Ключи хранятся локально.
 //
 
 import SwiftUI
 
 struct SettingsView: View {
-    @ObservedObject private var auth = AppServices.shared.authService
+    private let youTube = AppServices.shared.youTube
     private let ai = AppServices.shared.aiService
     @Environment(\.dismiss) private var dismiss
+
+    // MARK: Состояние источников
+
+    @State private var pipedMirrors: [String] = []
+    @State private var invidiousMirrors: [String] = []
+    @State private var youtubeAPIKey = ""
+    @State private var sourcesSaved = false
 
     // MARK: Состояние формы ИИ
 
@@ -23,9 +28,8 @@ struct SettingsView: View {
     @State private var modelName = ""
     @State private var isTesting = false
     @State private var testResult: TestResult?
-    @State private var isSaved = false
+    @State private var aiSaved = false
     @State private var errorMessage: String?
-    @State private var isLogoutConfirmationShown = false
 
     private enum TestResult {
         case success(String)
@@ -35,7 +39,9 @@ struct SettingsView: View {
     var body: some View {
         NavigationStack {
             Form {
-                spotifySection
+                sourcesSection
+                pipedSection
+                invidiousSection
                 aiSection
                 infoSection
             }
@@ -46,60 +52,93 @@ struct SettingsView: View {
                     Button("Готово") { dismiss() }
                 }
             }
-            .onAppear(perform: fillFromStoredConfiguration)
-            .confirmationDialog(
-                "Выйти из Spotify?",
-                isPresented: $isLogoutConfirmationShown,
-                titleVisibility: .visible
-            ) {
-                Button("Выйти", role: .destructive) {
-                    auth.logout()
-                    dismiss()
-                }
-            } message: {
-                Text("Токены удалятся из Keychain. Client ID и настройки ИИ останутся.")
-            }
+            .onAppear(perform: fillFromStoredValues)
             .errorAlert($errorMessage)
         }
     }
 
-    // MARK: Spotify
+    // MARK: Источники
 
-    private var spotifySection: some View {
-        Section("Spotify") {
-            if let profile = auth.userProfile {
-                HStack(spacing: 12) {
-                    Image(systemName: "person.crop.circle.fill")
-                        .font(.system(size: 40))
-                        .foregroundStyle(Theme.accent)
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text(profile.displayName ?? profile.id)
-                            .font(.body.weight(.semibold))
-                        Text(profile.email ?? profile.id)
-                            .font(.footnote)
-                            .foregroundStyle(.secondary)
-                            .lineLimit(1)
-                    }
-                }
-
-                HStack {
-                    Text("Подписка")
-                    Spacer()
-                    Text(profile.hasPremium ? "Premium" : "Бесплатный")
-                        .font(.subheadline.weight(.semibold))
-                        .foregroundStyle(profile.hasPremium ? Theme.accent : Color.secondary)
-                }
-            } else {
-                Label("Профиль ещё не загружен", systemImage: "person.crop.circle")
-                    .foregroundStyle(.secondary)
-            }
+    private var sourcesSection: some View {
+        Section {
+            TextField("YouTube Data API v3 — ключ (необязательно)", text: $youtubeAPIKey)
+                .keyboardType(.asciiCapable)
+                .autocorrectionDisabled()
+                .textInputAutocapitalization(.never)
 
             Button {
-                isLogoutConfirmationShown = true
+                saveSources()
             } label: {
-                Label("Выйти из аккаунта", systemImage: "rectangle.portrait.and.arrow.right")
+                Label("Сохранить источники", systemImage: "checkmark.circle.fill")
             }
+
+            if sourcesSaved {
+                Label("Источники сохранены", systemImage: "checkmark.circle")
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+            }
+        } header: {
+            Text("Поиск и стриминг")
+        } footer: {
+            Text("Ключ YouTube Data API ускоряет поиск и импорт плейлистов (создаётся в Google Cloud Console → APIs & Services → Credentials). Аудиопотоки всегда резолвятся через зеркала ниже.")
         }
+    }
+
+    private var pipedSection: some View {
+        Section {
+            ForEach(pipedMirrors.indices, id: \.self) { index in
+                mirrorField($pipedMirrors[index])
+            }
+            .onDelete { pipedMirrors.remove(atOffsets: $0) }
+
+            Button {
+                pipedMirrors.append("")
+            } label: {
+                Label("Добавить зеркало Piped", systemImage: "plus")
+            }
+
+            Button(role: .destructive) {
+                pipedMirrors = YouTubeMusicService.defaultPipedInstances
+            } label: {
+                Label("Сбросить к стандартным", systemImage: "arrow.uturn.backward")
+            }
+        } header: {
+            Text("Зеркала Piped API (по порядку)")
+        } footer: {
+            Text("Первое зеркало — основное, остальные резервные. Можно указать свой сервер Piped — он будет работать быстрее всех.")
+        }
+    }
+
+    private var invidiousSection: some View {
+        Section {
+            ForEach(invidiousMirrors.indices, id: \.self) { index in
+                mirrorField($invidiousMirrors[index])
+            }
+            .onDelete { invidiousMirrors.remove(atOffsets: $0) }
+
+            Button {
+                invidiousMirrors.append("")
+            } label: {
+                Label("Добавить зеркало Invidious", systemImage: "plus")
+            }
+
+            Button(role: .destructive) {
+                invidiousMirrors = YouTubeMusicService.defaultInvidiousInstances
+            } label: {
+                Label("Сбросить к стандартным", systemImage: "arrow.uturn.backward")
+            }
+        } header: {
+            Text("Зеркала Invidious API (резерв)")
+        } footer: {
+            Text("Используются, если ни одно зеркало Piped не ответило.")
+        }
+    }
+
+    private func mirrorField(_ binding: Binding<String>) -> some View {
+        TextField("https://pipedapi.example.com", text: binding)
+            .keyboardType(.URL)
+            .autocorrectionDisabled()
+            .textInputAutocapitalization(.never)
     }
 
     // MARK: ИИ-диджей
@@ -167,7 +206,7 @@ struct SettingsView: View {
                 }
             }
 
-            if isSaved {
+            if aiSaved {
                 Label("Настройки сохранены", systemImage: "checkmark.circle")
                     .font(.footnote)
                     .foregroundStyle(.secondary)
@@ -188,7 +227,7 @@ struct SettingsView: View {
                 baseURL = newProvider.defaultBaseURL
                 modelName = newProvider.defaultModel
                 testResult = nil
-                isSaved = false
+                aiSaved = false
             }
         )
     }
@@ -205,8 +244,8 @@ struct SettingsView: View {
             }
 
             VStack(alignment: .leading, spacing: 6) {
-                Text("Плеер — это пульт Spotify Connect: звук играет в приложении Spotify, здесь только управление.")
-                Text("Управление воспроизведением требует Spotify Premium. Медиатека, плейлисты и подборы ИИ доступны на любом аккаунте.")
+                Text("Автономный плеер YouTube Music: звук играет прямо в приложении через AVPlayer — без Spotify, подписок и внешних программ.")
+                Text("Поиск и аудиопотоки — через публичные зеркала Piped/Invidious; медиатека хранится только на устройстве.")
             }
             .font(.footnote)
             .foregroundStyle(.secondary)
@@ -214,14 +253,18 @@ struct SettingsView: View {
     }
 
     private var appVersion: String {
-        let version = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.0"
-        let build = Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "1"
+        let version = Bundle.main.infoDictionary? ["CFBundleShortVersionString"] as? String ?? "1.0"
+        let build = Bundle.main.infoDictionary? ["CFBundleVersion"] as? String ?? "1"
         return "\(version) (\(build))"
     }
 
-    // MARK: Действия
+    // MARK: Действия — источники
 
-    private func fillFromStoredConfiguration() {
+    private func fillFromStoredValues() {
+        pipedMirrors = youTube.pipedInstances
+        invidiousMirrors = youTube.invidiousInstances
+        youtubeAPIKey = youTube.youTubeAPIKey
+
         if let stored = ai.loadConfiguration() {
             provider = stored.provider
             apiKey = stored.apiKey
@@ -232,6 +275,21 @@ struct SettingsView: View {
             modelName = provider.defaultModel
         }
     }
+
+    private func saveSources() {
+        let piped = pipedMirrors
+        let invidious = invidiousMirrors
+        youTube.savePipedInstances(piped)
+        youTube.saveInvidiousInstances(invidious)
+        youTube.saveYouTubeAPIKey(youtubeAPIKey)
+
+        // Мгновенно подтягиваем нормализованные значения в поля.
+        pipedMirrors = youTube.pipedInstances
+        invidiousMirrors = youTube.invidiousInstances
+        sourcesSaved = true
+    }
+
+    // MARK: Действия — ИИ
 
     private var composedConfiguration: AIConfiguration {
         AIConfiguration(
@@ -248,13 +306,13 @@ struct SettingsView: View {
             return
         }
         ai.saveConfiguration(composedConfiguration)
-        isSaved = true
+        aiSaved = true
     }
 
     private func runTest() {
         Task { @MainActor in
             isTesting = true
-            isSaved = false
+            aiSaved = false
             defer { isTesting = false }
             do {
                 try await ai.testConfiguration(composedConfiguration)
