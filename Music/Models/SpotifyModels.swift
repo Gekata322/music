@@ -256,8 +256,9 @@ struct SpotifyPlaybackState: Codable, Hashable {
         } else {
             item = nil
         }
-        if let device = try? container.decode(SpotifyDevice.self, forKey: .device) {
-            device = device
+        // ВАЖНО: локальная константа называется decodedDevice, чтобы не затенять свойство.
+        if let decodedDevice = try? container.decode(SpotifyDevice.self, forKey: .device) {
+            device = decodedDevice
         } else {
             device = nil
         }
