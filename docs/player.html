@@ -1,0 +1,55 @@
+<!DOCTYPE html>
+<html>
+<head>
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <style>html, body { margin:0; padding:0; background:#000; overflow:hidden; }</style>
+</head>
+<body>
+  <div id="player"></div>
+  <script src="https://youtube.com"></script>
+  <script>
+    var player;
+    function postMsg(obj) {
+      if (window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.ytBridge) {
+        window.webkit.messageHandlers.ytBridge.postMessage(obj);
+      }
+    }
+    function onYouTubeIframeAPIReady() {
+      player = new YT.Player('player', {
+        height: '180',
+        width: '320',
+        playerVars: {
+          'playsinline': 1,
+          'autoplay': 1,
+          'controls': 0,
+          'rel': 0,
+          'fs': 0,
+          'modestbranding': 1
+        },
+        events: {
+          'onReady': function() { postMsg({ type: 'ready' }); },
+          'onStateChange': function(e) {
+            var dur = player.getDuration ? player.getDuration() : 0;
+            postMsg({ type: 'state', state: e.data, duration: dur || 0 });
+          },
+          'onError': function(e) { postMsg({ type: 'error', code: e.data }); }
+        }
+      });
+    }
+    function loadTrack(id) {
+      if (player && player.loadVideoById) {
+        player.loadVideoById({ videoId: id, startSeconds: 0 });
+        setTimeout(function() { if (player && player.playVideo) player.playVideo(); }, 250);
+      }
+    }
+    function playTrack() { if (player && player.playVideo) player.playVideo(); }
+    function pauseTrack() { if (player && player.pauseVideo) player.pauseVideo(); }
+    function seekTrack(sec) { if (player && player.seekTo) player.seekTo(sec, true); }
+    function pollTime() {
+      if (player && player.getCurrentTime && player.getPlayerState && player.getPlayerState() === 1) {
+        postMsg({ type: 'time', currentTime: player.getCurrentTime() || 0, duration: player.getDuration() || 0 });
+      }
+    }
+  </script>
+</body>
+</html>
