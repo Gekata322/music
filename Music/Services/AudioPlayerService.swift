@@ -3,11 +3,10 @@
 //  Music
 //
 //  Аудио-движок на базе встроенного YouTube IFrame Player API (WKWebView):
-//    - воспроизведение напрямую с YouTube по videoId через youtube-nocookie.com
-//      с корректным заголовком Referer (обход ошибки YouTube 152/153 в iOS WKWebView);
-//    - очередь воспроизведения с перемоткой и автопереходом;
-//    - фоновое воспроизведение (UIBackgroundModes: audio);
-//    - экран блокировки и гарнитура: MPNowPlayingInfoCenter + MPRemoteCommandCenter.
+//    - воспроизведение по videoId через https://www.youtube.com с корректным Referer;
+//    - WKWebView не скрыт через isHidden (iOS WebKit не запускает медиа в hidden view);
+//    - таймаут загрузки 12 сек и автоматический переход к следующему треку;
+//    - фоновое воспроизведение (UIBackgroundModes: audio) + экран блокировки.
 //
 
 import AVFoundation
@@ -28,7 +27,6 @@ final class AudioPlayerService: NSObject, ObservableObject, WKScriptMessageHandl
     @Published private(set) var isResolving = false
     @Published private(set) var duration: TimeInterval = 0
     @Published private(set) var currentTime: TimeInterval = 0
-    /// Текст последней ошибки воспроизведения (nil — ошибки нет).
     @Published var playbackError: String?
 
     // MARK: Внутреннее состояние
@@ -38,6 +36,7 @@ final class AudioPlayerService: NSObject, ObservableObject, WKScriptMessageHandl
     private var pendingVideoId: String?
 
     private var progressTimer: Timer?
+    private var loadTimeoutTask: Task<Void, Never>?
     private var artworkTask: Task<Void, Never>?
     private var interruptionObserver: NSObjectProtocol?
 
@@ -66,7 +65,7 @@ final class AudioPlayerService: NSObject, ObservableObject, WKScriptMessageHandl
         self.historyRecorder = historyRecorder
     }
 
-    // MARK: Настройка скрытого YouTube IFrame WKWebView
+    // MARK: Настройка WKWebView (не hidden, за пределами экрана)
 
     private func setupWebView() {
         let contentController = WKUserContentController()
@@ -77,11 +76,13 @@ final class AudioPlayerService: NSObject, ObservableObject, WKScriptMessageHandl
         config.allowsInlineMediaPlayback = true
         config.mediaTypesRequiringUserActionForPlayback = []
 
-        let wv = WKWebView(frame: CGRect(x: 0, y: 0, width: 320, height: 180), configuration: config)
+        // Важно: isHidden = false, иначе iOS WebKit замораживает загрузку и автоплей медиа.
+        // Размещаем фрейм 320x180 за пределами видимой области экрана.
+        let wv = WKWebView(frame: CGRect(x: -500, y: -500, width: 320, height: 180), configuration: config)
         wv.navigationDelegate = self
-        wv.customUserAgent = "Mozilla/5.0 (iPhone; CPU iPhone OS 18_2 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.2 Mobile/15E148 Safari/604.1"
-        wv.isHidden = true
-        wv.alpha = 0.01
+        wv.isOpaque = false
+        wv.backgroundColor = .clear
+        wv.isUserInteractionEnabled = false
 
         attachWebViewToWindow(wv)
         self.webView = wv
@@ -94,7 +95,7 @@ final class AudioPlayerService: NSObject, ObservableObject, WKScriptMessageHandl
            let window = scene.windows.first {
             window.addSubview(wv)
         } else {
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self, weak wv] in
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { [weak self, weak wv] in
                 guard let self, let wv else { return }
                 self.attachWebViewToWindow(wv)
             }
@@ -102,38 +103,47 @@ final class AudioPlayerService: NSObject, ObservableObject, WKScriptMessageHandl
     }
 
     private func loadPlayerHTML() {
-        let embedOrigin = "https://www.youtube-nocookie.com"
+        let originURL = "https://www.youtube.com"
         let html = """
         <!DOCTYPE html>
         <html>
         <head>
           <meta name="viewport" content="width=device-width, initial-scale=1.0">
-          <meta name="referrer" content="strict-origin-when-cross-origin">
           <style>html, body { margin:0; padding:0; background:#000; overflow:hidden; }</style>
         </head>
         <body>
           <div id="player"></div>
-          <script src="https://www.youtube.com/iframe_api"></script>
           <script>
             var player;
+            var apiLoaded = false;
+
             function postMsg(obj) {
               if (window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.ytBridge) {
                 window.webkit.messageHandlers.ytBridge.postMessage(obj);
               }
             }
+
+            var tag = document.createElement('script');
+            tag.src = "https://www.youtube.com/iframe_api";
+            tag.onerror = function() {
+              postMsg({ type: 'error', code: -2 });
+            };
+            var firstScriptTag = document.getElementsByTagName('script')[0];
+            firstScriptTag.parentNode.insertBefore(tag, firstScriptTag);
+
             function onYouTubeIframeAPIReady() {
+              apiLoaded = true;
               player = new YT.Player('player', {
                 height: '180',
                 width: '320',
-                host: '\(embedOrigin)',
                 playerVars: {
                   'playsinline': 1,
+                  'autoplay': 1,
                   'controls': 0,
                   'rel': 0,
                   'fs': 0,
                   'modestbranding': 1,
-                  'origin': '\(embedOrigin)',
-                  'widget_referrer': '\(embedOrigin)'
+                  'origin': '\(originURL)'
                 },
                 events: {
                   'onReady': function(e) {
@@ -149,26 +159,55 @@ final class AudioPlayerService: NSObject, ObservableObject, WKScriptMessageHandl
                 }
               });
             }
+
             function loadTrack(id) {
               if (player && player.loadVideoById) {
                 player.loadVideoById({ videoId: id, startSeconds: 0 });
+                setTimeout(function() {
+                  if (player && player.playVideo) player.playVideo();
+                }, 250);
               }
             }
             function playTrack() { if (player && player.playVideo) player.playVideo(); }
             function pauseTrack() { if (player && player.pauseVideo) player.pauseVideo(); }
             function seekTrack(sec) { if (player && player.seekTo) player.seekTo(sec, true); }
             function pollTime() {
-              if (player && player.getCurrentTime && player.getPlayerState && player.getPlayerState() === 1) {
-                var cur = player.getCurrentTime() || 0;
-                var dur = player.getDuration() || 0;
-                postMsg({ type: 'time', currentTime: cur, duration: dur });
+              if (player && player.getCurrentTime && player.getPlayerState) {
+                var st = player.getPlayerState();
+                if (st === 1) {
+                  var cur = player.getCurrentTime() || 0;
+                  var dur = player.getDuration() || 0;
+                  postMsg({ type: 'time', currentTime: cur, duration: dur });
+                }
               }
             }
           </script>
         </body>
         </html>
         """
-        webView?.loadHTMLString(html, baseURL: URL(string: embedOrigin))
+        webView?.loadHTMLString(html, baseURL: URL(string: originURL))
+    }
+
+    // MARK: WKNavigationDelegate
+
+    nonisolated func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
+        Task { @MainActor [weak self] in
+            self?.handleLoadFailure("Ошибка загрузки плеера: \(error.localizedDescription)")
+        }
+    }
+
+    nonisolated func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
+        Task { @MainActor [weak self] in
+            self?.handleLoadFailure("Нет доступа к YouTube: \(error.localizedDescription)")
+        }
+    }
+
+    private func handleLoadFailure(_ message: String) {
+        loadTimeoutTask?.cancel()
+        isResolving = false
+        isBuffering = false
+        isPlaying = false
+        playbackError = message
     }
 
     // MARK: WKScriptMessageHandler (события от YouTube)
@@ -200,6 +239,7 @@ final class AudioPlayerService: NSObject, ObservableObject, WKScriptMessageHandl
 
             switch state {
             case 1: // PLAYING
+                loadTimeoutTask?.cancel()
                 isResolving = false
                 isBuffering = false
                 isPlaying = true
@@ -212,15 +252,22 @@ final class AudioPlayerService: NSObject, ObservableObject, WKScriptMessageHandl
             case 3: // BUFFERING
                 isBuffering = true
             case 0: // ENDED
+                loadTimeoutTask?.cancel()
                 isPlaying = false
                 isBuffering = false
                 updateNowPlayingElapsed()
                 playNextTrack()
+            case -1, 5: // UNSTARTED / CUED — подталкиваем запуск
+                evalJS("playTrack()")
             default:
                 break
             }
 
         case "time":
+            loadTimeoutTask?.cancel()
+            isResolving = false
+            isBuffering = false
+            if !isPlaying { isPlaying = true }
             if let cur = payload["currentTime"] as? Double, cur.isFinite {
                 currentTime = cur
             }
@@ -230,14 +277,17 @@ final class AudioPlayerService: NSObject, ObservableObject, WKScriptMessageHandl
             updateNowPlayingElapsed()
 
         case "error":
+            loadTimeoutTask?.cancel()
             let code = payload["code"] as? Int ?? 0
             isResolving = false
             isBuffering = false
             isPlaying = false
-            if code == 101 || code == 150 || code == 152 {
-                playbackError = "YouTube запретил встраивание этого клипа (код \(code)). Попробуй выбрать аудио-версию (Topic / Lyrics) этого трека."
+            if code == -2 {
+                playbackError = "Не удалось загрузить скрипт YouTube. Проверь интернет или VPN."
+            } else if code == 101 || code == 150 || code == 152 {
+                playbackError = "Владелец запретил встраивание этого ролика (код \(code)). Выбери другую версию трека (Audio / Topic)."
             } else {
-                playbackError = "Ошибка YouTube плеера (код \(code)). Попробуй другой трек или проверь интернет."
+                playbackError = "Ошибка YouTube плеера (код \(code)). Попробуй другой трек."
             }
 
         default:
@@ -335,6 +385,7 @@ final class AudioPlayerService: NSObject, ObservableObject, WKScriptMessageHandl
     }
 
     func stopPlayback() {
+        loadTimeoutTask?.cancel()
         evalJS("pauseTrack()")
         isPlaying = false
         isBuffering = false
@@ -349,6 +400,8 @@ final class AudioPlayerService: NSObject, ObservableObject, WKScriptMessageHandl
 
     private func startCurrentTrack() {
         guard let track = queue[safe: queueIndex] else { return }
+
+        loadTimeoutTask?.cancel()
 
         if let wv = webView {
             attachWebViewToWindow(wv)
@@ -372,6 +425,26 @@ final class AudioPlayerService: NSObject, ObservableObject, WKScriptMessageHandl
             evalJS("loadTrack('\(sanitizeJS(track.videoId))')")
         } else {
             pendingVideoId = track.videoId
+            loadPlayerHTML()
+        }
+
+        startLoadTimeout(for: track.videoId)
+    }
+
+    /// Если за 12 секунд трек не начал играть — снимаем бесконечный спиннер и показываем причину.
+    private func startLoadTimeout(for videoId: String) {
+        loadTimeoutTask?.cancel()
+        loadTimeoutTask = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: 12_000_000_000)
+            guard !Task.isCancelled, let self else { return }
+            guard self.currentTrack?.videoId == videoId, !self.isPlaying else { return }
+            self.isResolving = false
+            self.isBuffering = false
+            if !self.isPlayerReady {
+                self.playbackError = "YouTube IFrame API не ответил за 12 сек. Проверь подключение к интернету."
+            } else {
+                self.playbackError = "Не удалось запустить трек за 12 сек. Попробуй другую версию трека (Audio / Topic)."
+            }
         }
     }
 
@@ -381,7 +454,7 @@ final class AudioPlayerService: NSObject, ObservableObject, WKScriptMessageHandl
         progressTimer?.invalidate()
         progressTimer = Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { [weak self] _ in
             Task { @MainActor [weak self] in
-                guard let self, self.isPlaying else { return }
+                guard let self, (self.isPlaying || self.isBuffering) else { return }
                 self.evalJS("pollTime()")
             }
         }
