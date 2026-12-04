@@ -9,26 +9,13 @@
 //       «Исполнитель — Название трека», приложение само находит каждый трек
 //       поиском YouTube и сразу запускает очередь.
 //
-//  Поддерживаются два провайдера:
-//    - Google Gemini (generativelanguage.googleapis.com);
-//    - любой OpenAI-совместимый REST-эндпоинт (/chat/completions):
-//      OpenAI, DeepSeek, OpenRouter, локальный Ollama и т.п.
-//
-//  Контракт с моделью: на выходе СТРОГО валидный JSON:
-//      режим 1: {"track_ids": [...], "comment": "..."}   (id — только из списка)
-//      режим 2: {"tracks": [{"artist": "...", "title": "..."}], "comment": "..."}
-//  API-ключ и параметры провайдера хранятся в Keychain.
-//
 
 import Foundation
 
 // MARK: - Провайдеры AI
 
-/// Поддерживаемые AI-провайдеры. Raw value хранится в Keychain.
 enum AIProvider: String, CaseIterable, Identifiable {
-    /// Google Gemini API (ключ бесплатно выдаётся в Google AI Studio).
     case gemini
-    /// Любой OpenAI-совместимый сервер: OpenAI, DeepSeek, OpenRouter, Ollama и т.д.
     case openAICompatible
 
     var id: String { rawValue }
@@ -40,27 +27,24 @@ enum AIProvider: String, CaseIterable, Identifiable {
         }
     }
 
-    /// Базовый URL API по умолчанию (без завершающего слэша).
     var defaultBaseURL: String {
         switch self {
         case .gemini: return "https://generativelanguage.googleapis.com/v1beta"
-        case .openAICompatible: return "https://api.openai.com/v1"
+        case .openAICompatible: return "https://models.github.ai/inference"
         }
     }
 
-    /// Модель по умолчанию — дешёвая и быстрая.
     var defaultModel: String {
         switch self {
-        case .gemini: return "gemini-2.5-flash"
-        case .openAICompatible: return "gpt-4o-mini"
+        case .gemini: return "gemini-3.5-flash-lite"
+        case .openAICompatible: return "openai/gpt-4o-mini"
         }
     }
 
-    /// Подсказка-плейсхолдер для поля API-ключа.
     var apiKeyPlaceholder: String {
         switch self {
         case .gemini: return "AIza..."
-        case .openAICompatible: return "sk-..."
+        case .openAICompatible: return "ghp_... или sk-..."
         }
     }
 }
@@ -98,13 +82,10 @@ enum AIServiceError: Error, LocalizedError {
 
 // MARK: - Конфигурация и результаты
 
-/// Настройки AI-провайдера. Хранятся в Keychain (API-ключ — секрет).
 struct AIConfiguration {
     var provider: AIProvider
     var apiKey: String
-    /// Базовый URL API (можно указать прокси или локальный сервер).
     var baseURL: String
-    /// Имя модели, например "gemini-2.5-flash" или "gpt-4o-mini".
     var model: String
 
     init(provider: AIProvider,
@@ -126,7 +107,6 @@ struct AIConfiguration {
     }
 }
 
-/// Результат подбора из медиатеки: список id (videoId) + объяснение.
 struct AISelectionResult {
     let trackIDs: [String]
     let comment: String
@@ -135,13 +115,11 @@ struct AISelectionResult {
     let model: String
 }
 
-/// Один трек из сгенерированного плейлиста.
 struct AITrackSuggestion: Equatable {
     let artist: String
     let title: String
 }
 
-/// Сгенерированный плейлист целиком.
 struct AIGeneratedTracks {
     let tracks: [AITrackSuggestion]
     let comment: String
@@ -154,8 +132,6 @@ struct AIGeneratedTracks {
 @MainActor
 final class AIDJService {
 
-    // MARK: Ключи Keychain
-
     private enum KeychainKey {
         static let provider = "ai.provider"
         static let apiKey = "ai.api_key"
@@ -163,8 +139,6 @@ final class AIDJService {
         static let model = "ai.model"
     }
 
-    /// Сколько треков максимум передаём модели: защита от гигантских медиатек
-    /// и лимитов контекста.
     private static let maxLibraryTracksInPrompt = 600
 
     private let keychain: KeychainStore
@@ -177,13 +151,11 @@ final class AIDJService {
 
     // MARK: Настройки
 
-    /// true, если API-ключ уже сохранён.
     var isConfigured: Bool {
         guard let apiKey = keychain.string(forKey: KeychainKey.apiKey) else { return false }
         return !apiKey.isEmpty
     }
 
-    /// Сохраняет конфигурацию AI (вызывается из настроек и онбординга).
     func saveConfiguration(_ configuration: AIConfiguration) {
         let trimmedKey = configuration.apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
         try? keychain.setString(configuration.provider.rawValue, forKey: KeychainKey.provider)
@@ -192,7 +164,6 @@ final class AIDJService {
         try? keychain.setString(configuration.model, forKey: KeychainKey.model)
     }
 
-    /// Загружает сохранённую конфигурацию; nil, если ключ ещё не сохранён.
     func loadConfiguration() -> AIConfiguration? {
         guard let apiKey = keychain.string(forKey: KeychainKey.apiKey), !apiKey.isEmpty else { return nil }
         let provider = AIProvider(rawValue: keychain.string(forKey: KeychainKey.provider) ?? "") ?? .gemini
@@ -202,7 +173,6 @@ final class AIDJService {
                                model: keychain.string(forKey: KeychainKey.model))
     }
 
-    /// Удаляет настройки AI (ключ, провайдера, модель).
     func clearConfiguration() {
         keychain.removeValue(forKey: KeychainKey.provider)
         keychain.removeValue(forKey: KeychainKey.apiKey)
@@ -210,7 +180,6 @@ final class AIDJService {
         keychain.removeValue(forKey: KeychainKey.model)
     }
 
-    /// Быстрая проверка, что ключ и модель рабочие (кнопка «Проверить»).
     func testConfiguration(_ configuration: AIConfiguration) async throws {
         let instruction = "Ты отвечаешь строго валидным JSON."
         let prompt = "Ответь строго JSON: {\"ok\": true}"
@@ -224,8 +193,6 @@ final class AIDJService {
 
     // MARK: Режим 1 — подбор из медиатеки
 
-    /// Просит AI выбрать треки из переданной медиатеки под текстовый запрос.
-    /// Возвращает только videoId, реально присутствующие в списке, в порядке ИИ.
     func selectTracksFromLibrary(_ tracks: [Track], userRequest: String, limit: Int = 30) async throws -> AISelectionResult {
         guard let configuration = loadConfiguration() else {
             throw AIServiceError.notConfigured
@@ -248,7 +215,6 @@ final class AIDJService {
 
         let parsed = try Self.parseTrackIDs(modelOutput)
 
-        // Фильтрация: выдуманные id отбрасываем, порядок и уникальность сохраняем.
         let knownIDs = Set(capped.map(\.videoId))
         var accepted: [String] = []
         var seen = Set<String>()
@@ -302,8 +268,6 @@ final class AIDJService {
 
     // MARK: Режим 2 — генерация нового плейлиста
 
-    /// Просит AI придумать плейлист «Исполнитель — Название» по запросу.
-    /// Приложение потом само находит треки поиском YouTube.
     func generatePlaylist(userRequest: String, trackCount: Int) async throws -> AIGeneratedTracks {
         guard let configuration = loadConfiguration() else {
             throw AIServiceError.notConfigured
@@ -346,7 +310,6 @@ final class AIDJService {
 
     // MARK: Google Gemini
 
-    /// POST {base}/models/{model}:generateContent?key=...  ->  candidates[0].content.parts[*].text
     private func requestGemini(prompt: String, configuration: AIConfiguration) async throws -> String {
         let base = Self.normalizedBaseURL(configuration.baseURL)
         let endpoint = "\(base)/models/\(configuration.model):generateContent"
@@ -368,7 +331,6 @@ final class AIDJService {
                 ["parts": [["text": prompt]]]
             ],
             "generationConfig": [
-                // Жёсткий JSON на уровне API — markdown-обёртка не появится в принципе.
                 "responseMimeType": "application/json",
                 "temperature": 0.9,
                 "maxOutputTokens": 4096
@@ -382,7 +344,8 @@ final class AIDJService {
 
     private static func extractGeminiText(from data: Data) throws -> String {
         guard let json = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else {
-            throw AIServiceError.badResponseFormat(detail: "Ответ не является JSON.")
+            let raw = String(data: data, encoding: .utf8)?.prefix(150) ?? ""
+            throw AIServiceError.badResponseFormat(detail: "Ответ не является JSON: \(raw)")
         }
         if let feedback = json["promptFeedback"] as? [String: Any],
            let blockReason = feedback["blockReason"] as? String {
@@ -407,7 +370,6 @@ final class AIDJService {
 
     // MARK: OpenAI-совместимый REST
 
-    /// POST {base}/chat/completions (Authorization: Bearer <ключ>) -> choices[0].message.content
     private func requestOpenAICompatible(prompt: String, systemInstruction: String, configuration: AIConfiguration) async throws -> String {
         let base = Self.normalizedBaseURL(configuration.baseURL)
         guard let url = URL(string: "\(base)/chat/completions") else {
@@ -420,8 +382,6 @@ final class AIDJService {
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         request.setValue("Bearer \(configuration.apiKey)", forHTTPHeaderField: "Authorization")
 
-        // Некоторые OpenAI-совместимые серверы не знают response_format или temperature:
-        // при 400 с упоминанием поля пробуем ещё раз без него.
         var omitResponseFormat = false
         var omitTemperature = false
 
@@ -462,7 +422,9 @@ final class AIDJService {
 
     private static func extractOpenAIText(from data: Data) throws -> String {
         guard let json = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else {
-            throw AIServiceError.badResponseFormat(detail: "Ответ не является JSON.")
+            let raw = String(data: data, encoding: .utf8)?
+                .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            throw AIServiceError.badResponseFormat(detail: "Сервер вернул не JSON: \(String(raw.prefix(150)))")
         }
         guard let choices = json["choices"] as? [[String: Any]],
               let firstChoice = choices.first else {
@@ -500,7 +462,6 @@ final class AIDJService {
         return data
     }
 
-    /// Достаёт понятное сообщение об ошибке из тела ответа.
     private static func extractAPIErrorMessage(from data: Data) -> String? {
         if let json = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] {
             if let error = json["error"] as? [String: Any],
@@ -535,7 +496,7 @@ final class AIDJService {
             ids = objects.compactMap { $0["id"] as? String }
         } else if let mixed = rawSuggestions as? [Any] {
             ids = mixed.compactMap {
-                ($0 as? String) ?? (($0 as? [String: Any])? ["id"] as? String)
+                ($0 as? String) ?? (($0 as? [String: Any])?["id"] as? String)
             }
         }
 
@@ -572,7 +533,6 @@ final class AIDJService {
                 suggestions.append(AITrackSuggestion(artist: cleanArtist.removingTopicSuffix(), title: cleanTitle))
             }
         } else if let lines = rawTracks as? [String] {
-            // Запасной формат: ["Исполнитель — Название", ...]
             for line in lines {
                 for separator in [" - ", " – ", " — "] {
                     if let range = line.range(of: separator) {
@@ -594,24 +554,21 @@ final class AIDJService {
         return (suggestions, comment.trimmingCharacters(in: .whitespacesAndNewlines))
     }
 
-    /// Снимает markdown-обёртку ```json ... ``` и обрезает всё вокруг фигурных скобок.
+    /// Снимает markdown-обёртку ```json ... ``` (даже если их несколько) и вырезает JSON от первой { до последней }.
     private static func extractJSONObject(from text: String) -> String? {
-        var trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-
-        if trimmed.hasPrefix("```") {
-            if let firstNewline = trimmed.firstIndex(of: "\n") {
-                trimmed = String(trimmed[trimmed.index(after: firstNewline)...])
-            }
-            if let closingFence = trimmed.range(of: "```", options: .backwards) {
-                trimmed = String(trimmed[..<closingFence.lowerBound])
-            }
-            trimmed = trimmed.trimmingCharacters(in: .whitespacesAndNewlines)
+        var cleaned = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let thinkEnd = cleaned.range(of: "</think>") {
+            cleaned = String(cleaned[thinkEnd.upperBound...])
         }
+        cleaned = cleaned
+            .replacingOccurrences(of: "```json", with: "", options: .caseInsensitive)
+            .replacingOccurrences(of: "```", with: "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
 
-        guard let openingBrace = trimmed.firstIndex(of: "{"),
-              let closingBrace = trimmed.lastIndex(of: "}"),
+        guard let openingBrace = cleaned.firstIndex(of: "{"),
+              let closingBrace = cleaned.lastIndex(of: "}"),
               openingBrace < closingBrace else { return nil }
-        return String(trimmed[openingBrace...closingBrace])
+        return String(cleaned[openingBrace...closingBrace])
     }
 
     // MARK: Вспомогательные
@@ -629,3 +586,4 @@ final class AIDJService {
         return base
     }
 }
+
