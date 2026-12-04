@@ -2,20 +2,20 @@
 //  AudioPlayerService.swift
 //  Music
 //
-//  Полностью автономный аудио-движок на AVPlayer:
-//    - стриминг прямых аудиоссылок (кандидаты от YouTubeMusicService);
+//  Аудио-движок на базе встроенного YouTube IFrame Player API (WKWebView):
+//    - воспроизведение напрямую с YouTube по videoId без зеркал Piped/Invidious;
 //    - очередь воспроизведения с перемоткой и автопереходом;
 //    - фоновое воспроизведение (UIBackgroundModes: audio);
-//    - экран блокировки и гарнитура: MPNowPlayingInfoCenter + MPRemoteCommandCenter;
-//    - авто-переключение источника, если зеркало не отдало рабочий поток.
+//    - экран блокировки и гарнитура: MPNowPlayingInfoCenter + MPRemoteCommandCenter.
 //
 
 import AVFoundation
 import MediaPlayer
 import UIKit
+import WebKit
 
 @MainActor
-final class AudioPlayerService: NSObject, ObservableObject {
+final class AudioPlayerService: NSObject, ObservableObject, WKScriptMessageHandler, WKNavigationDelegate {
 
     // MARK: Состояние для UI
 
@@ -32,17 +32,12 @@ final class AudioPlayerService: NSObject, ObservableObject {
 
     // MARK: Внутреннее состояние
 
-    private let player = AVPlayer()
-    private var timeObserver: Any?
-    private var itemStatusObservation: NSKeyValueObservation?
-    private var timeControlObservation: NSKeyValueObservation?
+    private var webView: WKWebView?
+    private var isPlayerReady = false
+    private var pendingVideoId: String?
 
-    private var streamCandidates: [URL] = []
-    private var candidateIndex = 0
-    private var resolveTask: Task<Void, Never>?
-    private var watchdogTask: Task<Void, Never>?
+    private var progressTimer: Timer?
     private var artworkTask: Task<Void, Never>?
-    private var endObserver: NSObjectProtocol?
     private var interruptionObserver: NSObjectProtocol?
 
     private var artwork: MPMediaItemArtwork?
@@ -51,7 +46,6 @@ final class AudioPlayerService: NSObject, ObservableObject {
     private var streamResolver: ((String) async throws -> [URL])?
     private var historyRecorder: ((Track) -> Void)?
 
-    private var isSeekInProgress = false
     private var areRemoteCommandsConfigured = false
 
     // MARK: Инициализация
@@ -59,23 +53,204 @@ final class AudioPlayerService: NSObject, ObservableObject {
     override init() {
         super.init()
         activateAudioSession()
-        installTimeObserver()
-        observeTimeControlStatus()
+        setupWebView()
+        startProgressTimer()
         observeInterruptions()
-        observeTrackEnd()
         configureRemoteCommands()
     }
 
-    /// Подключает сервисы: резолвер ссылок на аудиопоток и запись истории.
+    /// Сохраняем сигнатуру для совместимости с остальным кодом проекта.
     func configure(streamResolver: @escaping (String) async throws -> [URL],
                    historyRecorder: ((Track) -> Void)?) {
         self.streamResolver = streamResolver
         self.historyRecorder = historyRecorder
     }
 
+    // MARK: Настройка скрытого YouTube IFrame WKWebView
+
+    private func setupWebView() {
+        let contentController = WKUserContentController()
+        contentController.add(self, name: "ytBridge")
+
+        let config = WKWebViewConfiguration()
+        config.userContentController = contentController
+        config.allowsInlineMediaPlayback = true
+        config.mediaTypesRequiringUserActionForPlayback = []
+
+        let wv = WKWebView(frame: CGRect(x: 0, y: 0, width: 1, height: 1), configuration: config)
+        wv.navigationDelegate = self
+        wv.isHidden = true
+        wv.alpha = 0.01
+
+        attachWebViewToWindow(wv)
+        self.webView = wv
+        loadPlayerHTML()
+    }
+
+    private func attachWebViewToWindow(_ wv: WKWebView) {
+        guard wv.superview == nil else { return }
+        if let scene = UIApplication.shared.connectedScenes.first as? UIWindowScene,
+           let window = scene.windows.first {
+            window.addSubview(wv)
+        } else {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self, weak wv] in
+                guard let self, let wv else { return }
+                self.attachWebViewToWindow(wv)
+            }
+        }
+    }
+
+    private func loadPlayerHTML() {
+        let html = """
+        <!DOCTYPE html>
+        <html>
+        <head>
+          <meta name="viewport" content="width=device-width, initial-scale=1.0">
+          <style>html, body { margin:0; padding:0; background:#000; overflow:hidden; }</style>
+        </head>
+        <body>
+          <div id="player"></div>
+          <script src="https://www.youtube.com/iframe_api"></script>
+          <script>
+            var player;
+            function postMsg(obj) {
+              if (window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.ytBridge) {
+                window.webkit.messageHandlers.ytBridge.postMessage(obj);
+              }
+            }
+            function onYouTubeIframeAPIReady() {
+              player = new YT.Player('player', {
+                height: '1',
+                width: '1',
+                playerVars: {
+                  'playsinline': 1,
+                  'controls': 0,
+                  'rel': 0,
+                  'fs': 0,
+                  'modestbranding': 1,
+                  'origin': 'https://www.youtube.com'
+                },
+                events: {
+                  'onReady': function(e) {
+                    postMsg({ type: 'ready' });
+                  },
+                  'onStateChange': function(e) {
+                    var dur = player.getDuration ? player.getDuration() : 0;
+                    postMsg({ type: 'state', state: e.data, duration: dur || 0 });
+                  },
+                  'onError': function(e) {
+                    postMsg({ type: 'error', code: e.data });
+                  }
+                }
+              });
+            }
+            function loadTrack(id) {
+              if (player && player.loadVideoById) {
+                player.loadVideoById({ videoId: id, startSeconds: 0 });
+              }
+            }
+            function playTrack() { if (player && player.playVideo) player.playVideo(); }
+            function pauseTrack() { if (player && player.pauseVideo) player.pauseVideo(); }
+            function seekTrack(sec) { if (player && player.seekTo) player.seekTo(sec, true); }
+            function pollTime() {
+              if (player && player.getCurrentTime && player.getPlayerState && player.getPlayerState() === 1) {
+                var cur = player.getCurrentTime() || 0;
+                var dur = player.getDuration() || 0;
+                postMsg({ type: 'time', currentTime: cur, duration: dur });
+              }
+            }
+          </script>
+        </body>
+        </html>
+        """
+        webView?.loadHTMLString(html, baseURL: URL(string: "https://www.youtube.com"))
+    }
+
+    // MARK: WKScriptMessageHandler (события от YouTube)
+
+    nonisolated func userContentController(_ userContentController: WKUserContentController,
+                                       didReceive message: WKScriptMessage) {
+        guard message.name == "ytBridge",
+              let dict = message.body as? [String: Any],
+              let type = dict["type"] as? String else { return }
+
+        Task { @MainActor [weak self] in
+            self?.handleJSMessage(type: type, payload: dict)
+        }
+    }
+
+    private func handleJSMessage(type: String, payload: [String: Any]) {
+        switch type {
+        case "ready":
+            isPlayerReady = true
+            if let pending = pendingVideoId {
+                pendingVideoId = nil
+                evalJS("loadTrack('\(sanitizeJS(pending))')")
+            }
+
+        case "state":
+            let state = payload["state"] as? Int ?? -1
+            let dur = payload["duration"] as? Double ?? 0
+            if dur > 0 { duration = dur }
+
+            switch state {
+            case 1: // PLAYING
+                isResolving = false
+                isBuffering = false
+                isPlaying = true
+                playbackError = nil
+                updateNowPlayingInfo()
+            case 2: // PAUSED
+                isBuffering = false
+                isPlaying = false
+                updateNowPlayingInfo()
+            case 3: // BUFFERING
+                isBuffering = true
+            case 0: // ENDED
+                isPlaying = false
+                isBuffering = false
+                updateNowPlayingElapsed()
+                playNextTrack()
+            default:
+                break
+            }
+
+        case "time":
+            if let cur = payload["currentTime"] as? Double, cur.isFinite {
+                currentTime = cur
+            }
+            if let dur = payload["duration"] as? Double, dur.isFinite, dur > 0 {
+                duration = dur
+            }
+            updateNowPlayingElapsed()
+
+        case "error":
+            let code = payload["code"] as? Int ?? 0
+            isResolving = false
+            isBuffering = false
+            isPlaying = false
+            if code == 101 || code == 150 {
+                playbackError = "Владелец трека запретил воспроизведение во встроенном плеере (код \(code)). Выберите другую версию трека."
+            } else {
+                playbackError = "Ошибка YouTube плеера (код \(code)). Попробуйте другой трек или проверьте интернет."
+            }
+
+        default:
+            break
+        }
+    }
+
+    private func evalJS(_ script: String) {
+        webView?.evaluateJavaScript(script, completionHandler: nil)
+    }
+
+    private func sanitizeJS(_ value: String) -> String {
+        value.replacingOccurrences(of: "\\", with: "\\\\")
+             .replacingOccurrences(of: "'", with: "\\'")
+    }
+
     // MARK: Управление воспроизведением
 
-    /// Играет список треков, начиная с указанной позиции.
     func play(tracks: [Track], startingAt index: Int) {
         guard tracks.indices.contains(index), !tracks.isEmpty else { return }
         queue = tracks
@@ -83,12 +258,10 @@ final class AudioPlayerService: NSObject, ObservableObject {
         startCurrentTrack()
     }
 
-    /// Играет один трек (очередь из одного элемента).
     func playNow(_ track: Track) {
         play(tracks: [track], startingAt: 0)
     }
 
-    /// Ставит трек играть следующим после текущего.
     func playNext(_ track: Track) {
         if currentTrack == nil {
             playNow(track)
@@ -103,7 +276,6 @@ final class AudioPlayerService: NSObject, ObservableObject {
         queue = updated
     }
 
-    /// Добавляет трек в конец очереди.
     func appendToQueue(_ track: Track) {
         if currentTrack == nil {
             playNow(track)
@@ -118,7 +290,7 @@ final class AudioPlayerService: NSObject, ObservableObject {
     }
 
     func pause() {
-        player.pause()
+        evalJS("pauseTrack()")
         isPlaying = false
         updateNowPlayingInfo()
     }
@@ -126,12 +298,11 @@ final class AudioPlayerService: NSObject, ObservableObject {
     func resume() {
         guard currentTrack != nil else { return }
         activateAudioSession()
-        player.play()
+        evalJS("playTrack()")
         isPlaying = true
         updateNowPlayingInfo()
     }
 
-    /// Следующий трек очереди; после последнего — остановка.
     func playNextTrack() {
         guard queueIndex + 1 < queue.count else {
             pause()
@@ -141,7 +312,6 @@ final class AudioPlayerService: NSObject, ObservableObject {
         startCurrentTrack()
     }
 
-    /// Предыдущий трек; если прошло больше 3 секунд — перемотка в начало.
     func playPreviousTrack() {
         if currentTime > 3 || queueIndex == 0 {
             seek(to: 0)
@@ -154,19 +324,13 @@ final class AudioPlayerService: NSObject, ObservableObject {
     func seek(to seconds: TimeInterval) {
         let limit = duration > 0 ? duration : seconds
         let target = max(0, min(seconds, limit))
-        player.seek(to: CMTime(seconds: target, preferredTimescale: 600),
-                    toleranceBefore: .zero,
-                    toleranceAfter: .zero)
+        evalJS("seekTrack(\(target))")
         currentTime = target
         updateNowPlayingInfo()
     }
 
-    /// Полностью останавливает воспроизведение и очищает очередь.
     func stopPlayback() {
-        resolveTask?.cancel()
-        watchdogTask?.cancel()
-        player.pause()
-        player.replaceCurrentItem(with: nil)
+        evalJS("pauseTrack()")
         isPlaying = false
         isBuffering = false
         isResolving = false
@@ -181,148 +345,39 @@ final class AudioPlayerService: NSObject, ObservableObject {
     private func startCurrentTrack() {
         guard let track = queue[safe: queueIndex] else { return }
 
-        resolveTask?.cancel()
-        watchdogTask?.cancel()
+        if let wv = webView {
+            attachWebViewToWindow(wv)
+        }
 
         currentTrack = track
         currentTime = 0
         duration = track.duration ?? 0
         artwork = nil
+        playbackError = nil
         isPlaying = false
-        isBuffering = false
-        isResolving = streamResolver != nil
+        isBuffering = true
+        isResolving = true
 
         activateAudioSession()
         historyRecorder?(track)
         updateNowPlayingInfo()
         loadArtwork(for: track)
 
-        let videoId = track.videoId
-        resolveTask = Task { [weak self] in
-            guard let self else { return }
-            do {
-                guard let resolver = self.streamResolver else {
-                    self.isResolving = false
-                    self.playbackError = "Сервис поиска не подключён."
-                    return
-                }
-                let candidates = try await resolver(videoId)
-                try Task.checkCancellation()
-                self.isResolving = false
-                if candidates.isEmpty {
-                    self.playbackError = "Не удалось получить аудиопоток. Попробуй сменить зеркало в Настройках."
-                } else {
-                    self.streamCandidates = candidates
-                    self.playCandidate(at: 0)
-                }
-            } catch is CancellationError {
-                return
-            } catch {
-                self.isResolving = false
-                self.playbackError = error.userMessage
-            }
-        }
-    }
-
-    // MARK: Кандидаты потоков
-
-    private func playCandidate(at index: Int) {
-        guard streamCandidates.indices.contains(index) else {
-            playbackError = "Не удалось воспроизвести трек: все зеркала недоступны. Попробуй сменить инстанс в Настройках."
-            return
-        }
-        candidateIndex = index
-
-        itemStatusObservation?.invalidate()
-        let item = AVPlayerItem(url: streamCandidates[index])
-        item.preferredForwardBufferDuration = 8
-
-        itemStatusObservation = item.observe(\.status, options: [.new]) { [weak self] observedItem, _ in
-            Task { @MainActor [weak self] in
-                guard let self else { return }
-                switch observedItem.status {
-                case .readyToPlay:
-                    let seconds = observedItem.duration.seconds
-                    self.duration = seconds.isFinite && seconds > 0 ? seconds : self.duration
-                    self.player.play()
-                    self.isPlaying = true
-                    self.updateNowPlayingInfo()
-                    self.watchdogTask?.cancel()
-                case .failed:
-                    self.advanceToNextCandidate()
-                default:
-                    break
-                }
-            }
-        }
-
-        player.replaceCurrentItem(with: item)
-        player.play()
-        startWatchdog()
-    }
-
-    private func advanceToNextCandidate() {
-        let next = candidateIndex + 1
-        if streamCandidates.indices.contains(next) {
-            playCandidate(at: next)
+        if isPlayerReady {
+            evalJS("loadTrack('\(sanitizeJS(track.videoId))')")
         } else {
-            isPlaying = false
-            isResolving = false
-            playbackError = "Ни один источник аудио не сработал. Попробуй другое зеркало в Настройках или выбери другой трек."
+            pendingVideoId = track.videoId
         }
     }
 
-    /// Если поток не «завёлся» за 10 секунд — пробуем следующий источник.
-    private func startWatchdog() {
-        watchdogTask?.cancel()
-        watchdogTask = Task { [weak self] in
-            try? await Task.sleep(nanoseconds: 10_000_000_000)
-            guard !Task.isCancelled else { return }
-            self?.advanceIfStillSilent()
-        }
-    }
+    // MARK: Таймер прогресса и прерывания
 
-    private func advanceIfStillSilent() {
-        guard !isPlaying else { return }
-        advanceToNextCandidate()
-    }
-
-    // MARK: Наблюдение за плеером
-
-    private func installTimeObserver() {
-        let interval = CMTime(value: 1, timescale: 2)
-        timeObserver = player.addPeriodicTimeObserver(forInterval: interval, queue: .main) { [weak self] time in
+    private func startProgressTimer() {
+        progressTimer?.invalidate()
+        progressTimer = Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { [weak self] _ in
             Task { @MainActor [weak self] in
-                guard let self, !self.isSeekInProgress else { return }
-                let seconds = time.seconds
-                self.currentTime = seconds.isFinite && seconds > 0 ? seconds : 0
-                self.updateNowPlayingElapsed()
-            }
-        }
-    }
-
-    private func observeTimeControlStatus() {
-        timeControlObservation = player.observe(\.timeControlStatus, options: [.new]) { [weak self] observedPlayer, _ in
-            Task { @MainActor [weak self] in
-                guard let self else { return }
-                self.isBuffering = observedPlayer.timeControlStatus == .waitingToPlayAtSpecifiedRate
-            }
-        }
-    }
-
-    private func observeTrackEnd() {
-        endObserver = NotificationCenter.default.addObserver(
-            forName: .AVPlayerItemDidPlayToEndTime,
-            object: nil,
-            queue: .main
-        ) { [weak self] notification in
-            Task { @MainActor [weak self] in
-                guard let self,
-                      let finishedItem = notification.object as? AVPlayerItem,
-                      finishedItem === self.player.currentItem else { return }
-                self.isPlaying = false
-                self.updateNowPlayingElapsed()
-                self.playNextTrack()
+                guard let self, self.isPlaying else { return }
+                self.evalJS("pollTime()")
             }
         }
     }
@@ -360,7 +415,7 @@ final class AudioPlayerService: NSObject, ObservableObject {
             try AVAudioSession.sharedInstance().setCategory(.playback, mode: .default)
             try AVAudioSession.sharedInstance().setActive(true)
         } catch {
-            // Не критично: следующая попытка воспроизведения повторит активацию.
+            // Повторится при следующем запуске
         }
     }
 
@@ -441,8 +496,6 @@ final class AudioPlayerService: NSObject, ObservableObject {
             info[MPMediaItemPropertyPlaybackDuration] = duration
             info[MPNowPlayingInfoPropertyElapsedPlaybackTime] = currentTime
             info[MPNowPlayingInfoPropertyPlaybackRate] = isPlaying ? 1.0 : 0.0
-            //info[MPNowPlayingInfoPropertyQueueCount] = queue.count
-            //info[MPNowPlayingInfoPropertyQueueIndex] = queueIndex + 1
             if let artwork {
                 info[MPMediaItemPropertyArtwork] = artwork
             }
@@ -457,3 +510,4 @@ final class AudioPlayerService: NSObject, ObservableObject {
         MPNowPlayingInfoCenter.default().nowPlayingInfo = info
     }
 }
+
