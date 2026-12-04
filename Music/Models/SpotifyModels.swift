@@ -167,7 +167,7 @@ extension SpotifyTrack {
     }
 
     var coverURL: URL? {
-        album.images?.url
+        album.images?.reduce(nil as String?) { $0 ?? ($1.url.hasPrefix("https") ? $1.url : nil) }
             .flatMap(URL.init(string:))
     }
 }
