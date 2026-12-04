@@ -305,7 +305,7 @@ final class PlaylistDetailViewModel: ObservableObject {
         perform {
             _ = try await self.api.resolveActiveDeviceID()
             try await self.api.startPlayback(trackURIs: uris)
-            self.infoMessage = "Играет с трека «\(tracks[index].name)»."
+            self.infoMessage = "Играет с трека «\(self.tracks[index].name)»."
         }
     }
 
