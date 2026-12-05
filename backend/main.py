@@ -1,21 +1,10 @@
 """
 Music Backend — лёгкий аудио-сервер для iOS-приложения Music (Gekata322/music).
 
-FastAPI + yt-dlp, без внешних сервисов-посредников: iOS-плеер играет музыку
-нативным AVPlayer напрямую по URL этого сервера (HTTP 302 на аудиопоток
-YouTube), в том числе в фоне и с экрана блокировки.
-
-Эндпоинты:
-  GET /search?q=...&limit=20   поиск треков на YouTube (ytsearch, extract_flat)
-  GET /play/{video_id}         HTTP 302 на лучший аудиопоток; ?proxy=1 — поток через сервер
-  GET /stream/{video_id}       JSON {"videoId", "streamUrl", "duration"}; ?redirect=1 — 302
-  GET /health                  статус сервера и размер кэшей
-
-Деплой на Render.com / Koyeb — см. backend/README.md (Docker, порт из $PORT).
-
-Необязательные переменные окружения:
-  YTDLP_PROXY          прокси для запросов к YouTube (http/socks5)
-  YTDLP_COOKIES_FILE   путь или URL файла cookies (обход «Sign in to confirm you're not a bot»)
+FastAPI + yt-dlp:
+  - /play/{video_id} по умолчанию проксирует аудиопоток напрямую через сервер
+    с поддержкой Range-запросов (bytes=...) и HEAD-запросов, которые обязательно
+    выполняет нативный AVPlayer в iOS перед началом воспроизведения.
 """
 
 import asyncio
@@ -28,13 +17,13 @@ from typing import Any, Optional
 
 import httpx
 import yt_dlp
-from fastapi import FastAPI, HTTPException, Query, Request
+from fastapi import FastAPI, HTTPException, Query, Request, Response
 from fastapi.responses import RedirectResponse, StreamingResponse
 
 # ---------------------------------------------------------------- Настройки
 
 STREAM_TTL_SECONDS = 2 * 60 * 60      # кэш прямых ссылок на аудиопоток — 2 часа
-NEGATIVE_TTL_SECONDS = 2 * 60         # короткий кэш неудачных извлечений
+NEGATIVE_TTL_SECONDS = 30             # короткий кэш неудачных извлечений — 30 сек
 SEARCH_TTL_SECONDS = 10 * 60          # кэш поисковой выдачи
 
 VIDEO_ID_RE = re.compile(r"^[A-Za-z0-9_-]{11}$")
@@ -80,11 +69,14 @@ class TTLCache:
                            if now - stored_at > self.ttl_seconds]
                 for k in expired:
                     del self._data[k]
-                # если всё ещё переполнен — выкидываем самые старые записи
                 if len(self._data) > self.max_entries:
                     oldest = sorted(self._data.items(), key=lambda kv: kv[1][0])
                     for k, _ in oldest[: len(self._data) - self.max_entries]:
                         del self._data[k]
+
+    def delete(self, key: str) -> None:
+        with self._lock:
+            self._data.pop(key, None)
 
     def size(self) -> int:
         with self._lock:
@@ -95,7 +87,7 @@ STREAM_CACHE = TTLCache(STREAM_TTL_SECONDS)
 FAILED_CACHE = TTLCache(NEGATIVE_TTL_SECONDS, max_entries=256)
 SEARCH_CACHE = TTLCache(SEARCH_TTL_SECONDS)
 
-_EXTRACT_LOCK = threading.Lock()      # извлечения yt-dlp не должны идти параллельно
+_EXTRACT_LOCK = threading.Lock()
 
 
 # ---------------------------------------------------------------- yt-dlp
@@ -120,7 +112,7 @@ def ydl_base_opts() -> dict:
 
 
 def search_sync(query: str, limit: int) -> list[dict]:
-    """Поиск на YouTube через ytsearch{limit}:... (extract_flat — без извлечения потоков)."""
+    """Поиск на YouTube через ytsearch{limit}:..."""
     opts = ydl_base_opts() | {
         "extract_flat": True,
         "skip_download": True,
@@ -187,34 +179,37 @@ def pick_audio_format_url(formats: list[dict]) -> Optional[str]:
 
 
 def extract_stream_sync(video_id: str) -> dict:
-    """Извлекает прямую ссылку на лучший аудиопоток и длительность."""
+    """Извлекает прямую ссылку на лучший аудиопоток (m4a/AAC) и длительность."""
     opts = ydl_base_opts() | {
         "skip_download": True,
-        "format": "bestaudio[ext=m4a]/bestaudio/best",
+        "format": "bestaudio[ext=m4a]/140/bestaudio/best",
     }
     with yt_dlp.YoutubeDL(opts) as ydl:
         info = ydl.extract_info(f"https://www.youtube.com/watch?v={video_id}", download=False)
 
     duration = info.get("duration")
     url = info.get("url") or pick_audio_format_url(info.get("formats") or [])
+    http_headers = info.get("http_headers") or {}
     if not url:
         raise RuntimeError("Аудиопоток не найден")
-    return {"url": url, "duration": duration}
+    return {"url": url, "duration": duration, "headers": http_headers}
 
 
-def get_stream_info(video_id: str) -> dict:
-    """Прямая ссылка с кэшем на 2 часа и коротким негативным кэшем ошибок."""
-    cached = STREAM_CACHE.get(video_id)
-    if cached:
-        return cached
-    failed = FAILED_CACHE.get(video_id)
-    if failed:
-        raise RuntimeError(str(failed))
-
-    with _EXTRACT_LOCK:               # двойная проверка: не дублируем извлечение
+def get_stream_info(video_id: str, force_refresh: bool = False) -> dict:
+    """Прямая ссылка с кэшем на 2 часа."""
+    if not force_refresh:
         cached = STREAM_CACHE.get(video_id)
         if cached:
             return cached
+        failed = FAILED_CACHE.get(video_id)
+        if failed:
+            raise RuntimeError(str(failed))
+
+    with _EXTRACT_LOCK:
+        if not force_refresh:
+            cached = STREAM_CACHE.get(video_id)
+            if cached:
+                return cached
         started = time.time()
         try:
             info = extract_stream_sync(video_id)
@@ -230,7 +225,7 @@ def get_stream_info(video_id: str) -> dict:
 
 # ---------------------------------------------------------------- Приложение
 
-app = FastAPI(title="Music Backend", version="1.0.0")
+app = FastAPI(title="Music Backend", version="1.1.0")
 
 
 def validate_video_id(video_id: str) -> str:
@@ -244,6 +239,7 @@ def validate_video_id(video_id: str) -> str:
 async def root() -> dict:
     return {
         "service": "music-backend",
+        "version": "1.1.0",
         "endpoints": ["/search?q=...&limit=20", "/play/{video_id}",
                       "/stream/{video_id}", "/health"],
     }
@@ -309,8 +305,10 @@ async def stream(video_id: str, redirect: bool = False) -> Any:
     }
 
 
-@app.get("/play/{video_id}")
-async def play(video_id: str, request: Request, proxy: bool = False) -> Any:
+@app.api_route("/play/{video_id}", methods=["GET", "HEAD"])
+async def play(video_id: str, request: Request, redirect: bool = False) -> Any:
+    """По умолчанию проксирует поток через сервер (чтобы не было 403 из-за смены IP
+    между Render и iPhone и поддерживались Range-запросы AVPlayer)."""
     validate_video_id(video_id)
     try:
         info = await asyncio.to_thread(get_stream_info, video_id)
@@ -319,36 +317,52 @@ async def play(video_id: str, request: Request, proxy: bool = False) -> Any:
     except Exception as exc:
         raise HTTPException(status_code=502, detail=f"Не удалось извлечь аудиопоток: {exc}")
 
-    if proxy:
-        return await proxy_audio(info["url"], request)
-    return RedirectResponse(info["url"], status_code=302)
+    if redirect:
+        return RedirectResponse(info["url"], status_code=302)
+
+    return await proxy_audio(video_id, info, request)
 
 
 # ---------------------------------------------------------------- Проксирование
 
-UPSTREAM_HEADERS = {"User-Agent": USER_AGENT, "Referer": "https://www.youtube.com/"}
+PASSTHROUGH_HEADERS = (
+    "content-type",
+    "content-length",
+    "content-range",
+    "accept-ranges",
+    "etag",
+    "last-modified",
+)
 
-PASSTHROUGH_HEADERS = ("content-type", "content-length", "content-range",
-                       "accept-ranges", "etag", "last-modified")
 
+async def proxy_audio(video_id: str, info: dict, request: Request) -> Any:
+    """Проксирует аудиопоток через сервер с поддержкой HEAD и Range (bytes=0-1) для iOS AVPlayer."""
+    upstream_url = info["url"]
+    extracted_headers = info.get("headers") or {}
 
-async def proxy_audio(upstream_url: str, request: Request) -> StreamingResponse:
-    """Проксирует аудиопоток через сервер (с поддержкой Range для перемотки).
-
-    Нужен, когда googlevideo привязывает прямую ссылку к IP сервера: тогда
-    клиент играет по /play/{id}?proxy=1, а сервер сам качает трек с YouTube
-    и раздаёт его клиенту.
-    """
-    headers = dict(UPSTREAM_HEADERS)
+    headers = {
+        "User-Agent": extracted_headers.get("User-Agent", USER_AGENT),
+        "Referer": extracted_headers.get("Referer", "https://www.youtube.com/"),
+    }
     range_header = request.headers.get("range")
     if range_header:
         headers["Range"] = range_header
 
-    client = httpx.AsyncClient(follow_redirects=True,
-                               timeout=httpx.Timeout(20.0, read=120.0))
+    client = httpx.AsyncClient(
+        follow_redirects=True,
+        timeout=httpx.Timeout(20.0, read=120.0),
+    )
     try:
         req = client.build_request("GET", upstream_url, headers=headers)
         upstream = await client.send(req, stream=True)
+
+        # Если ссылка протухла или дала 403 — обновляем кэш один раз и повторяем
+        if upstream.status_code in (403, 410):
+            await upstream.aclose()
+            STREAM_CACHE.delete(video_id)
+            fresh_info = await asyncio.to_thread(get_stream_info, video_id, True)
+            req = client.build_request("GET", fresh_info["url"], headers=headers)
+            upstream = await client.send(req, stream=True)
     except Exception as exc:
         await client.aclose()
         raise HTTPException(status_code=502, detail=f"Аудиопоток недоступен: {exc}")
@@ -359,8 +373,22 @@ async def proxy_audio(upstream_url: str, request: Request) -> StreamingResponse:
         await client.aclose()
         raise HTTPException(status_code=502, detail=f"YouTube вернул HTTP {code} для аудиопотока")
 
-    response_headers = {name: upstream.headers.get(name)
-                        for name in PASSTHROUGH_HEADERS if upstream.headers.get(name)}
+    response_headers = {
+        name: upstream.headers.get(name)
+        for name in PASSTHROUGH_HEADERS
+        if upstream.headers.get(name)
+    }
+    if "accept-ranges" not in {k.lower() for k in response_headers}:
+        response_headers["Accept-Ranges"] = "bytes"
+    if "content-type" not in {k.lower() for k in response_headers}:
+        response_headers["Content-Type"] = "audio/mp4"
+
+    # Нативный AVPlayer сначала делает HEAD или Range: bytes=0-1 запрос
+    if request.method == "HEAD":
+        status_code = 200 if upstream.status_code == 206 else upstream.status_code
+        await upstream.aclose()
+        await client.aclose()
+        return Response(status_code=status_code, headers=response_headers)
 
     async def byte_iterator():
         try:
@@ -374,5 +402,6 @@ async def proxy_audio(upstream_url: str, request: Request) -> StreamingResponse:
         byte_iterator(),
         status_code=upstream.status_code,
         headers=response_headers,
-        media_type=response_headers.get("content-type", "audio/mp4"),
+        media_type=response_headers.get("Content-Type") or response_headers.get("content-type", "audio/mp4"),
     )
+
