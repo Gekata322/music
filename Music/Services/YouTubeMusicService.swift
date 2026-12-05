@@ -4,14 +4,16 @@
 //
 //  Поиск треков и получение аудиопотоков YouTube / YouTube Music.
 //
-//  Источники:
-//    1. Piped API (публичные инстансы + зеркала, порядок настраивается в Настройках);
-//    2. Invidious API (резервные зеркала);
-//    3. YouTube Data API v3 (опционально, по ключу из Google Cloud) — для поиска
-//       и импорта плейлистов. Аудиопотоки Data API не отдаёт, они всегда идут
-//       через зеркала Piped/Invidious.
+//  Источники (по приоритету):
+//    1. Собственный сервер аудио (backend/ — FastAPI + yt-dlp, адрес задаётся
+//       в Настройках → «Сервер аудио»): мгновенный поиск и нативные потоки
+//       для AVPlayer без зеркал, WKWebView и ошибки YouTube 152;
+//    2. YouTube Data API v3 (опционально, по ключу из Google Cloud) — поиск
+//       и импорт плейлистов;
+//    3. Piped API (публичные инстансы + зеркала) и Invidious API — резерв,
+//       если сервер не указан или недоступен.
 //
-//  Все запросы идут по очереди через список зеркал: первое рабочее выигрывает.
+//  Все запросы к резервным зеркалам идут по очереди: первое рабочее выигрывает.
 //
 
 import Foundation
@@ -32,13 +34,13 @@ enum YouTubeMusicError: LocalizedError {
         case .emptyQuery:
             return "Введите поисковый запрос."
         case .serverError(let status):
-            return "Зеркало вернуло ошибку HTTP \(status). Попробуй другое зеркало в Настройках."
+            return "Источник вернул ошибку HTTP \(status). Проверь адрес сервера аудио или попробуй другое зеркало в Настройках."
         case .badPayload(let detail):
-            return "Зеркало вернуло неожиданный формат ответа (\(detail)). Попробуй другое зеркало."
+            return "Источник вернул неожиданный формат ответа (\(detail)). Проверь сервер аудио или попробуй другое зеркало."
         case .noWorkingInstance(let detail):
-            return "Ни одно зеркало не ответило. Проверь интернет или укажи другие зеркала в Настройках.\n\nПодробности: \(detail)"
+            return "Ни один источник не ответил. Проверь интернет, адрес сервера аудио или зеркала в Настройках.\n\nПодробности: \(detail)"
         case .streamUnavailable:
-            return "Не удалось получить аудиопоток ни с одного зеркала. Попробуй ещё раз или смени зеркала в Настройках."
+            return "Не удалось получить аудиопоток ни с одного источника. Если задан сервер аудио — проверь его адрес в Настройках; иначе попробуй ещё раз или смени зеркала."
         case .invalidPlaylistURL:
             return "Ссылка не похожа на плейлист YouTube. Ожидается формат youtube.com/playlist?list=PL…"
         case .playlistNotSupported(let listID):
@@ -73,12 +75,16 @@ final class YouTubeMusicService {
     ]
 
     private enum StorageKey {
+        static let backendURL = "yt.backend.url"
         static let pipedInstances = "yt.piped.instances"
         static let invidiousInstances = "yt.invidious.instances"
         static let youTubeAPIKey = "yt.dataapi.key"
     }
 
     private let session: URLSession
+    /// Отдельная сессия для своего сервера: бесплатные тарифы Render/Koyeb
+    /// просыпаются изо сна до минуты, поэтому таймауты длиннее.
+    private let backendSession: URLSession
 
     init() {
         let configuration = URLSessionConfiguration.default
@@ -86,9 +92,40 @@ final class YouTubeMusicService {
         configuration.timeoutIntervalForResource = 30
         configuration.waitsForConnectivity = false
         session = URLSession(configuration: configuration)
+
+        let backendConfiguration = URLSessionConfiguration.default
+        backendConfiguration.timeoutIntervalForRequest = 45
+        backendConfiguration.timeoutIntervalForResource = 120
+        backendConfiguration.waitsForConnectivity = false
+        backendSession = URLSession(configuration: backendConfiguration)
     }
 
-    // MARK: Настройки зеркал
+    // MARK: Настройки сервера и зеркал
+
+    /// Базовый URL задеплоенного бэкенда (backend/ на Render/Koyeb).
+    /// Пустая строка — сервер не задан, работаем через зеркала.
+    var backendBaseURL: String {
+        UserDefaults.standard.string(forKey: StorageKey.backendURL) ?? ""
+    }
+
+    /// Задан ли собственный сервер аудио.
+    var hasBackend: Bool { !backendBaseURL.isEmpty }
+
+    func saveBackendURL(_ raw: String) {
+        let normalized = Self.normalizedInstanceURL(raw) ?? ""
+        UserDefaults.standard.set(normalized, forKey: StorageKey.backendURL)
+    }
+
+    /// URL воспроизведения: {backend}/play/{videoId} — HTTP 302 на аудиопоток.
+    /// proxied = true → ?proxy=1: поток качается через сервер (обход IP-binding).
+    func backendPlayURL(videoId: String, proxied: Bool) -> URL? {
+        guard hasBackend else { return nil }
+        var urlString = backendBaseURL + "/play/" + videoId
+        if proxied {
+            urlString += "?proxy=1"
+        }
+        return URL(string: urlString)
+    }
 
     var pipedInstances: [String] {
         let stored = Self.loadList(StorageKey.pipedInstances)
@@ -147,19 +184,32 @@ final class YouTubeMusicService {
 
     // MARK: Поиск
 
-    /// Ищет треки. Если задан ключ YouTube Data API — сначала через Google,
-    /// иначе через Piped с автоматическим fallback на Invidious.
+    /// Ищет треки: сначала через собственный сервер (если задан), затем —
+    /// YouTube Data API (если есть ключ), затем зеркала Piped → Invidious.
     func search(_ query: String) async throws -> [Track] {
         let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { throw YouTubeMusicError.emptyQuery }
 
+        var lastError = ""
+
+        // 1. Собственный сервер аудио: мгновенный поиск через yt-dlp без зеркал.
+        if hasBackend {
+            do {
+                let items = try await backendSearch(query: trimmed)
+                if !items.isEmpty { return Self.deduplicated(items) }
+            } catch {
+                lastError = "Сервер аудио: \(error.localizedDescription)"
+            }
+        }
+
+        // 2. Ключ YouTube Data API v3 (опционально).
         if !youTubeAPIKey.isEmpty {
             if let results = try? await searchViaYouTubeDataAPI(trimmed), !results.isEmpty {
                 return Self.deduplicated(results)
             }
         }
 
-        var lastError = ""
+        // 3. Зеркала Piped, затем Invidious — резерв, если сервер не задан.
         for base in pipedInstances {
             do {
                 let items = try await pipedSearch(query: trimmed, base: base)
@@ -177,6 +227,29 @@ final class YouTubeMusicService {
             }
         }
         throw YouTubeMusicError.noWorkingInstance(detail: lastError)
+    }
+
+    /// Поиск через собственный сервер: GET /search?q=...&limit=20
+    /// Ответ бэкенда: {"query": ..., "results": [{videoId, title, artist, duration, thumbnailURL}]}
+    private func backendSearch(query: String, limit: Int = 20) async throws -> [Track] {
+        var components = URLComponents(string: backendBaseURL + "/search")!
+        components.queryItems = [
+            URLQueryItem(name: "q", value: query),
+            URLQueryItem(name: "limit", value: String(limit))
+        ]
+        let (data, response) = try await backendSession.data(from: components.url!)
+        try Self.checkHTTP(response)
+        let root = try Self.jsonObject(data)
+        let items = root["results"] as? [[String: Any]] ?? []
+        return items.compactMap { item -> Track? in
+            guard let videoId = item["videoId"] as? String, !videoId.isEmpty else { return nil }
+            let title = ((item["title"] as? String) ?? "").decodingHTMLEntities()
+            guard !title.isEmpty else { return nil }
+            let artist = ((item["artist"] as? String) ?? "").removingTopicSuffix()
+            let thumbnail = item["thumbnailURL"] as? String
+            let duration = Self.flexibleDuration(item["duration"])
+            return Track(videoId: videoId, title: title, artist: artist, thumbnailURL: thumbnail, duration: duration)
+        }
     }
 
     /// Поиск через YouTube Data API v3 (videoCategoryId=10 — музыка).
@@ -273,11 +346,29 @@ final class YouTubeMusicService {
 
     // MARK: Аудиопотоки
 
-    /// Возвращает список URL-кандидатов аудиопотока, отсортированных по битрейту.
-    /// Для каждого зеркала Piped: прямая ссылка + прокси через зеркало инстанса;
-    /// затем Invidious с проксированием через сам инстанс (local=true).
+    /// Возвращает список URL-кандидатов аудиопотока в порядке приоритета:
+    ///   1) свой сервер: {backendURL}/play/{id} — HTTP 302 на аудиопоток,
+    ///      затем тот же адрес с ?proxy=1 (поток через сервер, если YouTube
+    ///      привязал прямую ссылку к IP сервера);
+    ///   2) зеркала Piped/Invidious — резерв, если сервер не задан.
     /// AVPlayer пробует кандидатов по очереди, если предыдущий не играет.
     func resolveStreamURLs(videoId: String) async throws -> [URL] {
+        if hasBackend {
+            var urls: [URL] = []
+            if let direct = backendPlayURL(videoId: videoId, proxied: false) {
+                urls.append(direct)
+            }
+            if let proxied = backendPlayURL(videoId: videoId, proxied: true) {
+                urls.append(proxied)
+            }
+            if !urls.isEmpty { return urls }
+        }
+        return try await resolveMirrorStreamURLs(videoId: videoId)
+    }
+
+    /// Кандидаты аудиопотока с зеркал Piped/Invidious (резервный путь).
+    /// Прямая ссылка + прокси через зеркало инстанса; AVPlayer пробует по очереди.
+    func resolveMirrorStreamURLs(videoId: String) async throws -> [URL] {
         var lastError = ""
         for base in pipedInstances {
             do {

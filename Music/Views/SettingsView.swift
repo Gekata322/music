@@ -2,8 +2,9 @@
 //  SettingsView.swift
 //  Music
 //
-//  Настройки: источники музыки (зеркала Piped/Invidious, ключ YouTube Data API)
-//  и ИИ-диджей (провайдер, ключ, модель). Ключи хранятся локально.
+//  Настройки: сервер аудио (Backend URL), источники музыки (зеркала
+//  Piped/Invidious, ключ YouTube Data API) и ИИ-диджей (провайдер, ключ,
+//  модель). Ключи хранятся локально.
 //
 
 import SwiftUI
@@ -15,6 +16,7 @@ struct SettingsView: View {
 
     // MARK: Состояние источников
 
+    @State private var backendURL = ""
     @State private var pipedMirrors: [String] = []
     @State private var invidiousMirrors: [String] = []
     @State private var youtubeAPIKey = ""
@@ -39,6 +41,7 @@ struct SettingsView: View {
     var body: some View {
         NavigationStack {
             Form {
+                backendSection
                 sourcesSection
                 pipedSection
                 invidiousSection
@@ -57,12 +60,12 @@ struct SettingsView: View {
         }
     }
 
-    // MARK: Источники
+    // MARK: Сервер аудио
 
-    private var sourcesSection: some View {
+    private var backendSection: some View {
         Section {
-            TextField("YouTube Data API v3 — ключ (необязательно)", text: $youtubeAPIKey)
-                .keyboardType(.asciiCapable)
+            TextField("https://my-music-api.onrender.com", text: $backendURL)
+                .keyboardType(.URL)
                 .autocorrectionDisabled()
                 .textInputAutocapitalization(.never)
 
@@ -78,9 +81,24 @@ struct SettingsView: View {
                     .foregroundStyle(.secondary)
             }
         } header: {
+            Text("Сервер аудио (Backend URL)")
+        } footer: {
+            Text("Адрес Python-сервера из папки backend/ репозитория, задеплоенного на Render.com или Koyeb (см. backend/README.md). Даёт мгновенный поиск и нативный звук через AVPlayer — без зеркал и WKWebView. Оставь пустым — будут работать зеркала ниже. Адрес хранится в UserDefaults и меняется без пересборки .ipa.")
+        }
+    }
+
+    // MARK: Источники
+
+    private var sourcesSection: some View {
+        Section {
+            TextField("YouTube Data API v3 — ключ (необязательно)", text: $youtubeAPIKey)
+                .keyboardType(.asciiCapable)
+                .autocorrectionDisabled()
+                .textInputAutocapitalization(.never)
+        } header: {
             Text("Поиск и стриминг")
         } footer: {
-            Text("Ключ YouTube Data API ускоряет поиск и импорт плейлистов (создаётся в Google Cloud Console → APIs & Services → Credentials). Аудиопотоки всегда резолвятся через зеркала ниже.")
+            Text("Ключ YouTube Data API — резервный источник поиска и импорта плейлистов, если сервер аудио не задан (создаётся в Google Cloud Console → APIs & Services → Credentials). Аудиопотоки: сервер аудио, а без него — зеркала ниже.")
         }
     }
 
@@ -103,9 +121,9 @@ struct SettingsView: View {
                 Label("Сбросить к стандартным", systemImage: "arrow.uturn.backward")
             }
         } header: {
-            Text("Зеркала Piped API (по порядку)")
+            Text("Зеркала Piped API (резерв)")
         } footer: {
-            Text("Первое зеркало — основное, остальные резервные. Можно указать свой сервер Piped — он будет работать быстрее всех.")
+            Text("Используются, если сервер аудио не задан или не ответил. Первое зеркало — основное, остальные резервные.")
         }
     }
 
@@ -130,7 +148,7 @@ struct SettingsView: View {
         } header: {
             Text("Зеркала Invidious API (резерв)")
         } footer: {
-            Text("Используются, если ни одно зеркало Piped не ответило.")
+            Text("Последний рубеж: используются, если ни сервер, ни зеркала Piped не ответили.")
         }
     }
 
@@ -244,8 +262,8 @@ struct SettingsView: View {
             }
 
             VStack(alignment: .leading, spacing: 6) {
-                Text("Автономный плеер YouTube Music: звук играет прямо в приложении через AVPlayer — без Spotify, подписок и внешних программ.")
-                Text("Поиск и аудиопотоки — через публичные зеркала Piped/Invidious; медиатека хранится только на устройстве.")
+                Text("Автономный плеер YouTube Music: звук играет прямо в приложении через нативный AVPlayer — без Spotify, подписок, WKWebView и внешних программ.")
+                Text("Поиск и звук — через свой сервер аудио (backend/ на Render/Koyeb); если он не задан — публичные зеркала Piped/Invidious. Медиатека хранится только на устройстве.")
             }
             .font(.footnote)
             .foregroundStyle(.secondary)
@@ -261,6 +279,7 @@ struct SettingsView: View {
     // MARK: Действия — источники
 
     private func fillFromStoredValues() {
+        backendURL = youTube.backendBaseURL
         pipedMirrors = youTube.pipedInstances
         invidiousMirrors = youTube.invidiousInstances
         youtubeAPIKey = youTube.youTubeAPIKey
@@ -279,11 +298,13 @@ struct SettingsView: View {
     private func saveSources() {
         let piped = pipedMirrors
         let invidious = invidiousMirrors
+        youTube.saveBackendURL(backendURL)
         youTube.savePipedInstances(piped)
         youTube.saveInvidiousInstances(invidious)
         youTube.saveYouTubeAPIKey(youtubeAPIKey)
 
         // Мгновенно подтягиваем нормализованные значения в поля.
+        backendURL = youTube.backendBaseURL
         pipedMirrors = youTube.pipedInstances
         invidiousMirrors = youTube.invidiousInstances
         sourcesSaved = true
