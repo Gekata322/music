@@ -52,7 +52,7 @@ from fastapi.responses import RedirectResponse, StreamingResponse
 
 # ---------------------------------------------------------------- Настройки
 
-APP_VERSION = "1.3.0"
+APP_VERSION = "1.3.1"
 
 STREAM_TTL_SECONDS = 2 * 60 * 60      # кэш прямых ссылок на аудиопоток — 2 часа
 NEGATIVE_TTL_SECONDS = 30             # короткий кэш неудачных извлечений — 30 сек
@@ -521,7 +521,15 @@ def extract_stream_yt_dlp(video_id: str) -> dict:
         try:
             info = _extract_yt_dlp_once(video_id, clients)
         except Exception as exc:
-            errors.append(f"[{'+'.join(clients)}] {_short_error(exc)}")
+            error = _short_error(exc)
+            errors.append(f"[{'+'.join(clients)}] {error}")
+            # Bot-check одинаково валит все клиенты player API — перебирать
+            # остальные наборы бессмысленно, это только затягивает путь к
+            # SoundCloud-фолбэку на десятки секунд. Сразу выходим.
+            if _is_bot_check(error):
+                log.warning("yt-dlp: bot-check (%s) — оставшиеся наборы клиентов пропущены",
+                            "+".join(clients))
+                break
             continue
 
         ok, probe_error = _probe_stream_url(info["url"], info.get("headers") or {})
@@ -648,7 +656,7 @@ def extract_stream_soundcloud(sc_id: str) -> dict:
 
 def _fetch_youtube_title(video_id: str) -> str:
     """Название трека через oEmbed YouTube — этот эндпоинт не блокируется
-    даже тогда, когда player API закрыт «Sign in to confirm you're not a bot»."""
+    даже тогда, когда player API закрыт «Sign in to confirm you're not a bot».«"""
     with httpx.Client(follow_redirects=True, timeout=10) as client:
         resp = client.get(
             "https://www.youtube.com/oembed",
