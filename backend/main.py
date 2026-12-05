@@ -1,10 +1,18 @@
 """
 Music Backend — лёгкий аудио-сервер для iOS-приложения Music (Gekata322/music).
 
-FastAPI + yt-dlp:
-  - /play/{video_id} по умолчанию проксирует аудиопоток напрямую через сервер
-    с поддержкой Range-запросов (bytes=...) и HEAD-запросов, которые обязательно
-    выполняет нативный AVPlayer в iOS перед началом воспроизведения.
+FastAPI + yt-dlp + pytubefix:
+  - /play/{video_id} отдаёт аудиопоток через сервер с поддержкой Range-запросов
+    (bytes=...) и HEAD-запросов, которые обязательно выполняет нативный AVPlayer
+    в iOS перед началом воспроизведения.
+  - Извлечение потока каскадное (extract_stream_sync):
+      1) yt-dlp с мобильными клиентами YouTube (ios / android_vr / tv_embedded / web);
+      2) резервный движок pytubefix (клиенты IOS и WEB, затем TV_EMBED/ANDROID_VR).
+    Каждая полученная ссылка проверяется живым Range-запросом с IP сервера:
+    мёртвые URL (403) и новые SABR/UMP-ответы отбраковываются, берётся следующий
+    клиент/движок. AVPlayer понимает только классические googlevideo-потоки.
+    Если все попытки провалились, /play и /stream возвращают HTTP 502 с реальной
+    причиной (тексты ошибок yt-dlp/pytubefix), а не безликий 404.
 """
 
 import asyncio
@@ -22,6 +30,8 @@ from fastapi.responses import RedirectResponse, StreamingResponse
 
 # ---------------------------------------------------------------- Настройки
 
+APP_VERSION = "1.2.0"
+
 STREAM_TTL_SECONDS = 2 * 60 * 60      # кэш прямых ссылок на аудиопоток — 2 часа
 NEGATIVE_TTL_SECONDS = 30             # короткий кэш неудачных извлечений — 30 сек
 SEARCH_TTL_SECONDS = 10 * 60          # кэш поисковой выдачи
@@ -33,8 +43,74 @@ USER_AGENT = (
     "(KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
 )
 
+# Клиенты YouTube для каскада yt-dlp: сначала мобильные (реже ловят bot-check
+# с дата-центровых IP), в конце обычный web как последний шанс.
+YTDLP_PLAYER_CLIENTS = ["ios", "android_vr", "tv_embedded", "web"]
+
+# Наборы клиентов для попытки 1. Первый — полный каскад из ТЗ (yt-dlp сам
+# перебирает клиентов). Но на дата-центровых IP он может выбрать клиент, чьи
+# URL googlevideo затем отклоняет (403) — поэтому дальше идут одиночные наборы
+# в том же порядке приоритетов, и каждая ссылка проверяется живым запросом.
+YTDLP_CLIENT_SETS: tuple[list[str], ...] = (
+    YTDLP_PLAYER_CLIENTS,   # ios → android_vr → tv_embedded → web (одним запросом)
+    ["tv_embedded"],        # эмпирически самый живучий на DC-IP: отдаёт itag 140
+    ["android_vr"],
+    ["web"],
+)
+
+# Клиенты pytubefix (попытка 2): IOS и WEB — из ТЗ; TV_EMBED и ANDROID_VR —
+# последний резерв. У IOS YouTube всё чаще отвечает протоколом SABR/UMP,
+# который AVPlayer не играет, — такие ответы отбраковывает probe-проверка.
+PYTUBEFIX_CLIENTS: tuple[str, ...] = ("IOS", "WEB", "TV_EMBED", "ANDROID_VR")
+
+# Заголовки для проксирования потоков, полученных через pytubefix: URL googlevideo
+# обычно привязан к типу клиента, поэтому User-Agent должен совпадать с тем,
+# которым pytubefix получал ссылку — иначе вероятен 403 при проксировании.
+PYTUBEFIX_HEADERS = {
+    "IOS": {
+        "User-Agent": "com.google.ios.youtube/21.26.4 (iPhone16,2; U; CPU iOS 18_1_0 like Mac OS X)",
+        "Referer": "https://www.youtube.com/",
+    },
+    "WEB": {
+        "User-Agent": USER_AGENT,
+        "Referer": "https://www.youtube.com/",
+    },
+    "TV_EMBED": {
+        "User-Agent": USER_AGENT,
+        "Referer": "https://www.youtube.com/",
+    },
+    "ANDROID_VR": {
+        "User-Agent": "com.google.android.apps.youtube.vr.oculus/1.61.48 (Linux; U; Android 12; eureka-user Build/SQ3A.220605.009.A1) gzip",
+        "Referer": "https://www.youtube.com/",
+    },
+}
+
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 log = logging.getLogger("music-backend")
+
+
+# ---------------------------------------------------------------- Ошибки
+
+class StreamExtractionError(RuntimeError):
+    """Все попытки извлечения (yt-dlp и pytubefix) не удались.
+
+    Несёт реальную причину сбоя — она попадает в HTTP 502, который /play и
+    /stream возвращают вместо прежнего безликого 404.
+    """
+
+    def __init__(self, message: str, ytdlp_error: str = "", pytubefix_error: str = ""):
+        super().__init__(message)
+        self.ytdlp_error = ytdlp_error
+        self.pytubefix_error = pytubefix_error
+
+
+def _short_error(exc: Exception, limit: int = 300) -> str:
+    """Компактное человекочитаемое описание исключения: одна строка, без 'ERROR: '."""
+    text = " ".join(str(exc).split())
+    if text.lower().startswith("error:"):
+        text = text[6:].strip()
+    text = text[:limit]
+    return text or exc.__class__.__name__
 
 
 # ---------------------------------------------------------------- Кэш
@@ -178,21 +254,172 @@ def pick_audio_format_url(formats: list[dict]) -> Optional[str]:
     return candidates[0]["url"]
 
 
-def extract_stream_sync(video_id: str) -> dict:
-    """Извлекает прямую ссылку на лучший аудиопоток (m4a/AAC) и длительность."""
+# ------------------------------------------------------- Каскад извлечения
+
+def _probe_stream_url(url: str, headers: dict, timeout: float = 8.0) -> tuple[bool, str]:
+    """Проверяет, что googlevideo реально отдаёт поток с IP этого сервера.
+
+    Отсекает: 403/410 (IP-привязка, PO Token, протухание) и ответы протокола
+    SABR/UMP (application/vnd.yt-ump) — их AVPlayer проиграть не может.
+    Возвращает (ok, причина_сбоя)."""
+    request_headers = {
+        "User-Agent": headers.get("User-Agent", USER_AGENT),
+        "Referer": headers.get("Referer", "https://www.youtube.com/"),
+        "Range": "bytes=0-1",
+    }
+    try:
+        with httpx.Client(follow_redirects=True, timeout=timeout) as client:
+            resp = client.get(url, headers=request_headers)
+        ctype = (resp.headers.get("content-type") or "").lower()
+        if resp.status_code in (200, 206) and "ump" not in ctype:
+            return True, ""
+        return False, f"HTTP {resp.status_code}, content-type={ctype or 'нет'}"
+    except Exception as exc:
+        return False, _short_error(exc, 120)
+
+
+def _extract_yt_dlp_once(video_id: str, clients: list[str]) -> dict:
+    """Одно извлечение yt-dlp с заданным набором клиентов."""
     opts = ydl_base_opts() | {
         "skip_download": True,
         "format": "bestaudio[ext=m4a]/140/bestaudio/best",
+        "extractor_args": {
+            "youtube": {"player_client": list(clients)},
+        },
     }
     with yt_dlp.YoutubeDL(opts) as ydl:
         info = ydl.extract_info(f"https://www.youtube.com/watch?v={video_id}", download=False)
 
     duration = info.get("duration")
     url = info.get("url") or pick_audio_format_url(info.get("formats") or [])
-    http_headers = info.get("http_headers") or {}
     if not url:
-        raise RuntimeError("Аудиопоток не найден")
-    return {"url": url, "duration": duration, "headers": http_headers}
+        raise RuntimeError("yt-dlp не вернул аудиопоток")
+    engine = "yt-dlp" if len(clients) != 1 else f"yt-dlp:{clients[0]}"
+    return {
+        "url": url,
+        "duration": duration,
+        "headers": info.get("http_headers") or {},
+        "engine": engine,
+    }
+
+
+def extract_stream_yt_dlp(video_id: str) -> dict:
+    """Попытка 1: yt-dlp с мобильными клиентами YouTube (ios / android_vr /
+    tv_embedded / web) и форматом bestaudio[ext=m4a]/140/bestaudio/best.
+
+    Каждая полученная ссылка проверяется живым Range-запросом (_probe_stream_url):
+    если googlevideo отдаёт 403 или SABR/UMP, берётся следующий набор клиентов.
+    Мобильные клиенты обычно не требуют PO Token и реже упираются в
+    «Sign in to confirm you're not a bot» с дата-центровых IP (Render, Koyeb)."""
+    errors: list[str] = []
+    for clients in YTDLP_CLIENT_SETS:
+        try:
+            info = _extract_yt_dlp_once(video_id, clients)
+        except Exception as exc:
+            errors.append(f"[{'+'.join(clients)}] {_short_error(exc)}")
+            continue
+
+        ok, probe_error = _probe_stream_url(info["url"], info.get("headers") or {})
+        if ok:
+            return info
+        errors.append(f"[{'+'.join(clients)}] поток недоступен: {probe_error}")
+        log.warning("yt-dlp [%s] дал неживую ссылку (%s) — пробую следующий набор клиентов",
+                    "+".join(clients), probe_error)
+
+    raise RuntimeError("; ".join(errors) or "yt-dlp: неизвестная ошибка")
+
+
+def _pytubefix_proxies() -> Optional[dict]:
+    """Прокси из YTDLP_PROXY (если задан) — pytubefix ходит с того же IP, что и yt-dlp."""
+    proxy = os.getenv("YTDLP_PROXY", "").strip()
+    if not proxy:
+        return None
+    return {"http": proxy, "https": proxy}
+
+
+def extract_stream_pytubefix(video_id: str) -> dict:
+    """Попытка 2 (резервный движок): pytubefix — клиенты IOS и WEB из ТЗ,
+    затем TV_EMBED и ANDROID_VR как последний резерв.
+
+    Полностью независимая от yt-dlp реализация Innertube: когда yt-dlp
+    заблокирован, pytubefix часто всё ещё достаёт поток. Каждая ссылка так же
+    проверяется probe-запросом: если клиент отдал SABR/UMP (как сейчас IOS) —
+    он отбраковывается, пробуется следующий."""
+    try:
+        from pytubefix import YouTube
+    except ImportError as exc:
+        raise RuntimeError("pytubefix не установлен (проверь requirements.txt)") from exc
+
+    proxies = _pytubefix_proxies()
+    errors: list[str] = []
+    for client in PYTUBEFIX_CLIENTS:
+        try:
+            kwargs: dict = {"client": client}
+            if proxies:
+                kwargs["proxies"] = proxies
+            try:
+                yt = YouTube(f"https://www.youtube.com/watch?v={video_id}", **kwargs)
+            except TypeError:
+                # Очень старые версии pytubefix без параметра proxies
+                kwargs.pop("proxies", None)
+                yt = YouTube(f"https://www.youtube.com/watch?v={video_id}", **kwargs)
+
+            stream = (
+                yt.streams.filter(only_audio=True, file_extension="mp4")
+                .order_by("abr").desc().first()
+            )
+            if stream is None or not stream.url:
+                raise RuntimeError(f"клиент {client}: аудиопоток mp4/m4a не найден")
+
+            client_headers = dict(PYTUBEFIX_HEADERS.get(client, PYTUBEFIX_HEADERS["WEB"]))
+            ok, probe_error = _probe_stream_url(stream.url, client_headers)
+            if not ok:
+                errors.append(f"{client}: поток недоступен ({probe_error})")
+                log.warning("pytubefix %s дал неживую ссылку (%s) — пробую следующий клиент",
+                            client, probe_error)
+                continue
+
+            log.info("pytubefix: поток %s через клиент %s (abr=%s)",
+                     video_id, client, getattr(stream, "abr", None))
+            return {
+                "url": stream.url,
+                "duration": yt.length,
+                "headers": client_headers,
+                "engine": f"pytubefix:{client.lower()}",
+            }
+        except Exception as exc:
+            errors.append(f"{client}: {_short_error(exc)}")
+
+    raise RuntimeError(" | ".join(errors) or "pytubefix: неизвестная ошибка")
+
+
+def extract_stream_sync(video_id: str) -> dict:
+    """Каскадное извлечение прямой ссылки на лучший аудиопоток:
+       1) yt-dlp (мобильные клиенты с проверкой каждой ссылки),
+       2) pytubefix (IOS/WEB/TV_EMBED/ANDROID_VR с той же проверкой).
+       При провале всех попыток бросает StreamExtractionError с реальными
+       причинами — они попадут в HTTP 502."""
+    ytdlp_error = ""
+    try:
+        return extract_stream_yt_dlp(video_id)
+    except Exception as exc:
+        ytdlp_error = _short_error(exc)
+        log.warning("yt-dlp не смог извлечь %s: %s", video_id, ytdlp_error)
+
+    try:
+        info = extract_stream_pytubefix(video_id)
+    except Exception as exc:
+        pytubefix_error = _short_error(exc)
+        log.warning("pytubefix не смог извлечь %s: %s", video_id, pytubefix_error)
+        raise StreamExtractionError(
+            f"Не удалось извлечь аудиопоток ни одним движком — "
+            f"yt-dlp: {ytdlp_error} | pytubefix: {pytubefix_error}",
+            ytdlp_error=ytdlp_error,
+            pytubefix_error=pytubefix_error,
+        ) from None
+
+    log.info("pytubefix: резервный движок спас %s (engine=%s)", video_id, info.get("engine"))
+    return info
 
 
 def get_stream_info(video_id: str, force_refresh: bool = False) -> dict:
@@ -203,7 +430,7 @@ def get_stream_info(video_id: str, force_refresh: bool = False) -> dict:
             return cached
         failed = FAILED_CACHE.get(video_id)
         if failed:
-            raise RuntimeError(str(failed))
+            raise StreamExtractionError(str(failed))
 
     with _EXTRACT_LOCK:
         if not force_refresh:
@@ -217,15 +444,23 @@ def get_stream_info(video_id: str, force_refresh: bool = False) -> dict:
             FAILED_CACHE.set(video_id, str(exc))
             log.warning("extract %s failed: %s", video_id, exc)
             raise
-        log.info("extract %s ok (%.1fs, duration=%s)", video_id, time.time() - started,
-                 info.get("duration"))
+        log.info("extract %s ok (%.1fs, duration=%s, engine=%s)",
+                 video_id, time.time() - started, info.get("duration"), info.get("engine"))
         STREAM_CACHE.set(video_id, info)
         return info
 
 
+def _pytubefix_version() -> Optional[str]:
+    try:
+        import pytubefix
+    except Exception:
+        return None
+    return getattr(pytubefix, "__version__", "unknown")
+
+
 # ---------------------------------------------------------------- Приложение
 
-app = FastAPI(title="Music Backend", version="1.1.0")
+app = FastAPI(title="Music Backend", version=APP_VERSION)
 
 
 def validate_video_id(video_id: str) -> str:
@@ -239,7 +474,8 @@ def validate_video_id(video_id: str) -> str:
 async def root() -> dict:
     return {
         "service": "music-backend",
-        "version": "1.1.0",
+        "version": APP_VERSION,
+        "engines": ["yt-dlp (ios/android_vr/tv_embedded/web)", "pytubefix (IOS/WEB/TV_EMBED/ANDROID_VR)"],
         "endpoints": ["/search?q=...&limit=20", "/play/{video_id}",
                       "/stream/{video_id}", "/health"],
     }
@@ -251,6 +487,7 @@ async def health() -> dict:
         "status": "ok",
         "time": int(time.time()),
         "ytDlp": yt_dlp.version.__version__,
+        "pytubefix": _pytubefix_version(),
         "cachedStreams": STREAM_CACHE.size(),
         "cachedSearches": SEARCH_CACHE.size(),
     }
@@ -289,8 +526,9 @@ async def stream(video_id: str, redirect: bool = False) -> Any:
     validate_video_id(video_id)
     try:
         info = await asyncio.to_thread(get_stream_info, video_id)
-    except RuntimeError as exc:
-        raise HTTPException(status_code=404, detail=str(exc))
+    except StreamExtractionError as exc:
+        # Все попытки провалились — отдаём реальную причину, а не 404
+        raise HTTPException(status_code=502, detail=str(exc))
     except Exception as exc:
         raise HTTPException(status_code=502, detail=f"Не удалось извлечь аудиопоток: {exc}")
 
@@ -301,6 +539,7 @@ async def stream(video_id: str, redirect: bool = False) -> Any:
         "videoId": video_id,
         "streamUrl": info["url"],
         "duration": info.get("duration"),
+        "engine": info.get("engine"),
         "expiresIn": STREAM_TTL_SECONDS,
     }
 
@@ -308,12 +547,14 @@ async def stream(video_id: str, redirect: bool = False) -> Any:
 @app.api_route("/play/{video_id}", methods=["GET", "HEAD"])
 async def play(video_id: str, request: Request, redirect: bool = False) -> Any:
     """По умолчанию проксирует поток через сервер (чтобы не было 403 из-за смены IP
-    между Render и iPhone и поддерживались Range-запросы AVPlayer)."""
+    между Render и iPhone). Поддерживает HEAD и Range-запросы (Accept-Ranges: bytes),
+    которые выполняет нативный AVPlayer перед началом воспроизведения."""
     validate_video_id(video_id)
     try:
         info = await asyncio.to_thread(get_stream_info, video_id)
-    except RuntimeError as exc:
-        raise HTTPException(status_code=404, detail=str(exc))
+    except StreamExtractionError as exc:
+        # Все попытки провалились — отдаём реальную причину, а не 404
+        raise HTTPException(status_code=502, detail=str(exc))
     except Exception as exc:
         raise HTTPException(status_code=502, detail=f"Не удалось извлечь аудиопоток: {exc}")
 
@@ -404,4 +645,3 @@ async def proxy_audio(video_id: str, info: dict, request: Request) -> Any:
         headers=response_headers,
         media_type=response_headers.get("Content-Type") or response_headers.get("content-type", "audio/mp4"),
     )
-
