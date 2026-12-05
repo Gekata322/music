@@ -4,7 +4,15 @@
 //
 //  Нативный аудио-движок на AVPlayer — без WKWebView и YouTube IFrame API.
 //    - играет аудио напрямую по URL: свой сервер {backendURL}/play/{videoId}
-//      (HTTP 302 на аудиопоток) или прямые ссылки зеркал Piped/Invidious;
+//      (сервер отдаёт поток сам, с поддержкой Range) или прямые ссылки зеркал
+//      Piped/Invidious;
+//    - оффлайн-кэш: треки, уже звучавшие через сервер, сохраняются на диск
+//      (AudioCacheService, до 1 ГБ LRU) и при повторном включении играют
+//      мгновенно — локальный файл, без сети и без сервера;
+//    - prefetch: на ~70% текущего трека заранее просим сервер извлечь
+//      следующий — переключение очереди происходит без паузы;
+//    - таймаут старта адаптивный: холодный Render просыпается до минуты,
+//      поэтому кандидату своего сервера даётся 60 секунд, зеркалам — 15;
 //    - кандидаты потока пробуются по очереди: сбой или таймаут старта —
 //      переключение на следующий URL, затем на резервный резолвер (зеркала);
 //    - фоновое воспроизведение (UIBackgroundModes: audio), Now Playing на
@@ -52,6 +60,11 @@ final class AudioPlayerService: NSObject, ObservableObject {
     private var fallbackStreamResolver: ((String) async throws -> [URL])?
     private var historyRecorder: ((Track) -> Void)?
 
+    /// Оффлайн-кэш прослушанных треков (подключается из AppServices).
+    private var audioCache: AudioCacheService?
+    /// Прогрев серверного кэша для следующего трека очереди (AppServices).
+    private var prefetcher: ((Track) -> Void)?
+
     private var areRemoteCommandsConfigured = false
     private var isPausedByUser = false
 
@@ -61,8 +74,13 @@ final class AudioPlayerService: NSObject, ObservableObject {
     private var usedFallbackResolver = false
     private var lastAttemptFailure: String?
 
-    /// Сколько секунд даём кандидату начать играть, прежде чем пробовать следующий.
-    private let startTimeout: TimeInterval = 15
+    /// Prefetch следующего трека уже выполнен для текущего воспроизведения.
+    private var didPrefetchNext = false
+    /// Треки, фон-докачка которых в оффлайн-кэш уже запущена.
+    private var cachingVideoIds: Set<String> = []
+
+    /// Таймаут старта по умолчанию — для зеркал и локальных файлов.
+    private let defaultStartTimeout: TimeInterval = 15
 
     private static let streamFailureMessage =
         "Не удалось получить аудиопоток ни с одного источника. Если задан сервер аудио — проверь его адрес в Настройках; иначе проверь сеть и зеркала."
@@ -80,10 +98,14 @@ final class AudioPlayerService: NSObject, ObservableObject {
 
     func configure(streamResolver: @escaping (String) async throws -> [URL],
                    fallbackStreamResolver: ((String) async throws -> [URL])? = nil,
-                   historyRecorder: ((Track) -> Void)?) {
+                   historyRecorder: ((Track) -> Void)?,
+                   audioCache: AudioCacheService? = nil,
+                   prefetcher: ((Track) -> Void)? = nil) {
         self.streamResolver = streamResolver
         self.fallbackStreamResolver = fallbackStreamResolver
         self.historyRecorder = historyRecorder
+        self.audioCache = audioCache
+        self.prefetcher = prefetcher
     }
 
     // MARK: Настройка AVPlayer
@@ -101,6 +123,7 @@ final class AudioPlayerService: NSObject, ObservableObject {
                 if seconds.isFinite, seconds >= 0 {
                     self.currentTime = seconds
                     self.updateNowPlayingElapsed()
+                    self.prefetchNextTrackIfDue()
                 }
             }
         }
@@ -229,6 +252,7 @@ final class AudioPlayerService: NSObject, ObservableObject {
         isBuffering = false
         isResolving = false
         isPausedByUser = false
+        didPrefetchNext = false
         currentTrack = nil
         queue = []
         queueIndex = 0
@@ -257,15 +281,26 @@ final class AudioPlayerService: NSObject, ObservableObject {
         streamCandidateIndex = 0
         usedFallbackResolver = false
         lastAttemptFailure = nil
+        didPrefetchNext = false
 
         historyRecorder?(track)
         updateNowPlayingInfo()
         loadArtwork(for: track)
 
+        // Мгновенный путь: трек уже в оффлайн-кэше — играем локальный файл
+        // без сети, без сервера и без ожидания извлечения потока.
+        if let cachedURL = audioCache?.cachedFile(for: track.videoId) {
+            isResolving = false
+            streamCandidates = [cachedURL]
+            streamCandidateIndex = 0
+            beginPlaybackAttempt()
+            return
+        }
+
         Task { [weak self] in
             guard let self else { return }
             do {
-                // Быстрый путь: свой сервер (/play/{id} — мгновенный 302), иначе зеркала.
+                // Быстрый путь: свой сервер ({backend}/play/{id}), иначе зеркала.
                 let urls = try await self.streamResolver?(track.videoId) ?? []
                 guard self.currentTrack?.videoId == track.videoId else { return } // трек сменился
                 guard !urls.isEmpty else {
@@ -368,7 +403,7 @@ final class AudioPlayerService: NSObject, ObservableObject {
         }
     }
 
-    /// Звук пошёл — снимаем все «грузовые» состояния.
+    /// Звук пошёл — снимаем все «грузовые» состояния и в фоне сохраняем трек в оффлайн-кэш.
     private func markPlaying() {
         startTimeoutTask?.cancel()
         isResolving = false
@@ -376,6 +411,42 @@ final class AudioPlayerService: NSObject, ObservableObject {
         isPlaying = true
         playbackError = nil
         updateNowPlayingInfo()
+        cacheCurrentTrackIfNeeded()
+    }
+
+    /// Текущий трек играет с сервера — докачиваем его в оффлайн-кэш в фоне,
+    /// чтобы следующий запуск открылся мгновенно и без сети.
+    private func cacheCurrentTrackIfNeeded() {
+        guard let audioCache, let track = currentTrack else { return }
+        guard streamCandidateIndex < streamCandidates.count else { return }
+        let url = streamCandidates[streamCandidateIndex]
+        // Кэшируем только потоки своего сервера: локальный файл уже в кэше,
+        // а прямые ссылки зеркал — разовые и ненадёжные для докачки.
+        guard !url.isFileURL, url.path.contains("/play/") else { return }
+        guard !cachingVideoIds.contains(track.videoId) else { return }
+        guard audioCache.cachedFile(for: track.videoId) == nil else { return }
+        cachingVideoIds.insert(track.videoId)
+        let videoId = track.videoId
+        Task { [weak self] in
+            defer { self?.cachingVideoIds.remove(videoId) }
+            do {
+                let (tempURL, _) = try await URLSession.shared.download(from: url)
+                self?.audioCache?.storeDownloadedFile(at: tempURL, for: videoId)
+            } catch {
+                // Не критично: оффлайн-копия появится при следующем прослушивании.
+            }
+        }
+    }
+
+    /// Прогрев: на ~70% текущего трека заранее просим сервер извлечь следующий —
+    /// к моменту переключения прямая ссылка уже в серверном кэше (2 часа).
+    private func prefetchNextTrackIfDue() {
+        guard !didPrefetchNext, isPlaying, duration > 0 else { return }
+        guard currentTime >= duration * 0.7 else { return }
+        didPrefetchNext = true
+        guard let next = queue[safe: queueIndex + 1] else { return }
+        guard audioCache?.cachedFile(for: next.videoId) == nil else { return }
+        prefetcher?(next)
     }
 
     private func advanceToNextCandidate(reason: String?) {
@@ -419,13 +490,22 @@ final class AudioPlayerService: NSObject, ObservableObject {
         }
     }
 
-    /// Кандидат не заиграл за startTimeout секунд — переходим к следующему.
+    /// Кандидат не заиграл за отведённое время — переходим к следующему.
+    /// Холодному серверу (пробуждение Render до минуты + каскад извлечения
+    /// yt-dlp → pytubefix → SoundCloud) даём 60 секунд, зеркалам — 15,
+    /// локальному файлу — 10.
+    private func timeout(for url: URL) -> TimeInterval {
+        if url.isFileURL { return 10 }
+        if url.path.contains("/play/") { return 60 }
+        return defaultStartTimeout
+    }
+
     private func armStartTimeout(for url: URL) {
         startTimeoutTask?.cancel()
-        let timeout = startTimeout
+        let limit = timeout(for: url)
         startTimeoutTask = Task { [weak self] in
             do {
-                try await Task.sleep(nanoseconds: UInt64(timeout * 1_000_000_000))
+                try await Task.sleep(nanoseconds: UInt64(limit * 1_000_000_000))
             } catch {
                 return // задачу отменили — кандидат уже играет
             }
