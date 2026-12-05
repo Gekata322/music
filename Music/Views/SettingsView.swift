@@ -187,7 +187,6 @@ struct SettingsView: View {
                 .textInputAutocapitalization(.never)
 
             TextField("Модель: \(provider.defaultModel)", text: $modelName)
-                .keyboardType(.URL)
                 .autocorrectionDisabled()
                 .textInputAutocapitalization(.never)
 
