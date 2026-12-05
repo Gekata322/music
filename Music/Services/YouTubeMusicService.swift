@@ -26,6 +26,7 @@ enum YouTubeMusicError: LocalizedError {
     case badPayload(detail: String)
     case noWorkingInstance(detail: String)
     case streamUnavailable
+    case soundcloudNeedsBackend
     case invalidPlaylistURL
     case playlistNotSupported(listID: String)
 
@@ -41,6 +42,8 @@ enum YouTubeMusicError: LocalizedError {
             return "Ни один источник не ответил. Проверь интернет, адрес сервера аудио или зеркала в Настройках.\n\nПодробности: \(detail)"
         case .streamUnavailable:
             return "Не удалось получить аудиопоток ни с одного источника. Если задан сервер аудио — проверь его адрес в Настройках; иначе попробуй ещё раз или смени зеркала."
+        case .soundcloudNeedsBackend:
+            return "Трек из SoundCloud (id с префиксом sc_) играет только через сервер аудио. Укажи его адрес в Настройках → «Сервер аудио»."
         case .invalidPlaylistURL:
             return "Ссылка не похожа на плейлист YouTube. Ожидается формат youtube.com/playlist?list=PL…"
         case .playlistNotSupported(let listID):
@@ -116,15 +119,13 @@ final class YouTubeMusicService {
         UserDefaults.standard.set(normalized, forKey: StorageKey.backendURL)
     }
 
-    /// URL воспроизведения: {backend}/play/{videoId} — HTTP 302 на аудиопоток.
-    /// proxied = true → ?proxy=1: поток качается через сервер (обход IP-binding).
-    func backendPlayURL(videoId: String, proxied: Bool) -> URL? {
+    /// URL воспроизведения: {backend}/play/{videoId}.
+    /// Сервер сам извлекает аудио (YouTube → SoundCloud-фолбэк) и отдаёт поток
+    /// с поддержкой Range — AVPlayer играет напрямую с сервера, без IP-привязки
+    /// googlevideo-ссылок и без параметров: проксирование включено по умолчанию.
+    func backendPlayURL(videoId: String) -> URL? {
         guard hasBackend else { return nil }
-        var urlString = backendBaseURL + "/play/" + videoId
-        if proxied {
-            urlString += "?proxy=1"
-        }
-        return URL(string: urlString)
+        return URL(string: backendBaseURL + "/play/" + videoId)
     }
 
     var pipedInstances: [String] {
@@ -346,22 +347,13 @@ final class YouTubeMusicService {
 
     // MARK: Аудиопотоки
 
-    /// Возвращает список URL-кандидатов аудиопотока в порядке приоритета:
-    ///   1) свой сервер: {backendURL}/play/{id} — HTTP 302 на аудиопоток,
-    ///      затем тот же адрес с ?proxy=1 (поток через сервер, если YouTube
-    ///      привязал прямую ссылку к IP сервера);
+    /// Возвращает URL-кандидаты аудиопотока в порядке приоритета:
+    ///   1) свой сервер: {backendURL}/play/{id} — сервер отдаёт поток сам
+    ///      (с поддержкой Range и HEAD для AVPlayer);
     ///   2) зеркала Piped/Invidious — резерв, если сервер не задан.
-    /// AVPlayer пробует кандидатов по очереди, если предыдущий не играет.
     func resolveStreamURLs(videoId: String) async throws -> [URL] {
-        if hasBackend {
-            var urls: [URL] = []
-            if let direct = backendPlayURL(videoId: videoId, proxied: false) {
-                urls.append(direct)
-            }
-            if let proxied = backendPlayURL(videoId: videoId, proxied: true) {
-                urls.append(proxied)
-            }
-            if !urls.isEmpty { return urls }
+        if let backendURL = backendPlayURL(videoId: videoId) {
+            return [backendURL]
         }
         return try await resolveMirrorStreamURLs(videoId: videoId)
     }
@@ -369,6 +361,12 @@ final class YouTubeMusicService {
     /// Кандидаты аудиопотока с зеркал Piped/Invidious (резервный путь).
     /// Прямая ссылка + прокси через зеркало инстанса; AVPlayer пробует по очереди.
     func resolveMirrorStreamURLs(videoId: String) async throws -> [URL] {
+        // Зеркала умеют только YouTube-id: треки SoundCloud (sc_...) играют
+        // исключительно через свой сервер — не тратим время на заведомо
+        // мёртвые запросы ко всем инстансам.
+        guard !videoId.hasPrefix("sc_") else {
+            throw YouTubeMusicError.soundcloudNeedsBackend
+        }
         var lastError = ""
         for base in pipedInstances {
             do {
@@ -387,6 +385,29 @@ final class YouTubeMusicService {
             }
         }
         throw YouTubeMusicError.streamUnavailable
+    }
+
+    /// Прогрев серверного кэша: GET /stream/{id} запускает извлечение на сервере
+    /// заранее (вызывается на ~70% текущего трека), и следующий трек стартует
+    /// мгновенно — прямая ссылка уже лежит в серверном кэше на 2 часа.
+    /// Ошибки глушатся: prefetch никогда не ломает воспроизведение.
+    func prefetchStream(videoId: String) async {
+        guard hasBackend, let url = URL(string: backendBaseURL + "/stream/" + videoId) else { return }
+        _ = try? await backendSession.data(from: url)
+    }
+
+    /// Пинг /health: будит спящий сервер (Render/Koyeb) и проверяет его живость.
+    /// Возвращает true, если сервер ответил 2xx.
+    func pingHealth() async -> Bool {
+        guard hasBackend, let url = URL(string: backendBaseURL + "/health") else { return false }
+        do {
+            let (data, response) = try await session.data(from: url)
+            guard let http = response as? HTTPURLResponse,
+                  (200..<300).contains(http.statusCode), !data.isEmpty else { return false }
+            return true
+        } catch {
+            return false
+        }
     }
 
     /// Потоки через Piped API: /streams/{id} -> audioStreams[] + proxyUrl
