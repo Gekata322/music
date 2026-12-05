@@ -24,13 +24,22 @@ final class AppServices {
     /// ИИ-диджей (Gemini / OpenAI-совместимый).
     let aiService = AIDJService()
 
+    /// Оффлайн-кэш прослушанных треков (до 1 ГБ, LRU) на диске устройства.
+    let audioCache = AudioCacheService()
+
+    /// Пинг «Сервера аудио» каждые 4 минуты, пока приложение на переднем плане:
+    /// Render/Koyeb усыпляет инстанс без трафика, и без прогрева первый Play
+    /// ждал бы пробуждение сервера до минуты.
+    private lazy var keepAlive = BackendKeepAlive(youTube: youTube)
+
     private init() {
         let youTubeService = youTube
         let libraryStore = library
         player.configure(
             streamResolver: { videoId in
-                // Быстрый путь: свой сервер ({backend}/play/{id} — мгновенный 302).
-                // Если сервер не задан — основной резолвер сам вернёт зеркала.
+                // Быстрый путь: свой сервер ({backend}/play/{id}) — сервер сам
+                // отдаёт поток с поддержкой Range. Если сервер не задан,
+                // основной резолвер сам вернёт зеркала.
                 try await youTubeService.resolveStreamURLs(videoId: videoId)
             },
             fallbackStreamResolver: { videoId in
@@ -41,7 +50,14 @@ final class AppServices {
             },
             historyRecorder: { track in
                 libraryStore.addToHistory(track)
+            },
+            audioCache: audioCache,
+            prefetcher: { track in
+                // На ~70% текущего трека заранее извлекаем следующий на сервере —
+                // переключение очереди происходит без паузы на извлечение.
+                Task { await youTubeService.prefetchStream(videoId: track.videoId) }
             }
         )
+        keepAlive.start()
     }
 }
