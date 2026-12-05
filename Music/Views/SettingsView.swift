@@ -3,8 +3,8 @@
 //  Music
 //
 //  Настройки: сервер аудио (Backend URL), источники музыки (зеркала
-//  Piped/Invidious, ключ YouTube Data API) и ИИ-диджей (провайдер, ключ,
-//  модель). Ключи хранятся локально.
+//  Piped/Invidious, ключ YouTube Data API), ИИ-диджей (провайдер, ключ,
+//  модель) и оффлайн-кэш аудио. Ключи хранятся локально.
 //
 
 import SwiftUI
@@ -33,6 +33,11 @@ struct SettingsView: View {
     @State private var aiSaved = false
     @State private var errorMessage: String?
 
+    // MARK: Состояние оффлайн-кэша
+
+    @State private var cacheSummary = ""
+    @State private var isClearingCache = false
+
     private enum TestResult {
         case success(String)
         case failure(String)
@@ -46,6 +51,7 @@ struct SettingsView: View {
                 pipedSection
                 invidiousSection
                 aiSection
+                cacheSection
                 infoSection
             }
             .navigationTitle("Настройки")
@@ -181,6 +187,7 @@ struct SettingsView: View {
                 .textInputAutocapitalization(.never)
 
             TextField("Модель: \(provider.defaultModel)", text: $modelName)
+                .keyboardType(.URL)
                 .autocorrectionDisabled()
                 .textInputAutocapitalization(.never)
 
@@ -250,6 +257,38 @@ struct SettingsView: View {
         )
     }
 
+    // MARK: Оффлайн-кэш
+
+    private var cacheSection: some View {
+        Section {
+            HStack {
+                Text("Занято на устройстве")
+                Spacer()
+                Text(cacheSummary.isEmpty ? "—" : cacheSummary)
+                    .foregroundStyle(.secondary)
+            }
+
+            Button(role: .destructive) {
+                clearAudioCache()
+            } label: {
+                HStack(spacing: 6) {
+                    if isClearingCache {
+                        ProgressView()
+                            .controlSize(.small)
+                    } else {
+                        Image(systemName: "trash.fill")
+                    }
+                    Text("Очистить кэш аудио")
+                }
+            }
+            .disabled(isClearingCache)
+        } header: {
+            Text("Оффлайн-кэш аудио")
+        } footer: {
+            Text("Прослушанные треки сохраняются на устройстве (до 1 ГБ) и при повторном включении играют мгновенно — даже без интернета. При переполнении первыми вытесняются самые старые.")
+        }
+    }
+
     // MARK: О приложении
 
     private var infoSection: some View {
@@ -283,6 +322,7 @@ struct SettingsView: View {
         pipedMirrors = youTube.pipedInstances
         invidiousMirrors = youTube.invidiousInstances
         youtubeAPIKey = youTube.youTubeAPIKey
+        refreshCacheInfo()
 
         if let stored = ai.loadConfiguration() {
             provider = stored.provider
@@ -308,6 +348,30 @@ struct SettingsView: View {
         pipedMirrors = youTube.pipedInstances
         invidiousMirrors = youTube.invidiousInstances
         sourcesSaved = true
+    }
+
+    // MARK: Действия — оффлайн-кэш
+
+    private func refreshCacheInfo() {
+        let cache = AppServices.shared.audioCache
+        let bytes = cache.totalSizeBytes()
+        let count = cache.entryCount()
+        cacheSummary = count == 0 ? "пусто" : "\(Self.formattedSize(bytes)) · \(count) тр."
+    }
+
+    private func clearAudioCache() {
+        isClearingCache = true
+        Task { @MainActor in
+            AppServices.shared.audioCache.clearAll()
+            // Небольшая пауза, чтобы прогресс был заметен и на маленьком кэше.
+            try? await Task.sleep(nanoseconds: 300_000_000)
+            isClearingCache = false
+            refreshCacheInfo()
+        }
+    }
+
+    private static func formattedSize(_ bytes: UInt64) -> String {
+        ByteCountFormatter.string(fromByteCount: Int64(bytes), countStyle: .file)
     }
 
     // MARK: Действия — ИИ
