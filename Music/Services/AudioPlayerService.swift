@@ -37,6 +37,7 @@ final class AudioPlayerService: NSObject, ObservableObject {
     private var playerItem: AVPlayerItem?
     private var timeObserver: Any?
     private var itemObservations: [NSKeyValueObservation] = []
+    private var playerTimeControlObservation: NSKeyValueObservation?
     private var endObserver: NSObjectProtocol?
 
     private var startTimeoutTask: Task<Void, Never>?
@@ -100,6 +101,26 @@ final class AudioPlayerService: NSObject, ObservableObject {
                 if seconds.isFinite, seconds >= 0 {
                     self.currentTime = seconds
                     self.updateNowPlayingElapsed()
+                }
+            }
+        }
+
+        // timeControlStatus есть только у AVPlayer (у AVPlayerItem такого свойства
+        // нет): следим за плеером один раз за весь его жизненный цикл. Здесь
+        // узнаём, что звук реально пошёл (снимаем таймаут старта), и что идёт
+        // буферизация.
+        playerTimeControlObservation = newPlayer.observe(\.timeControlStatus, options: [.new]) { [weak self] observedPlayer, _ in
+            Task { @MainActor [weak self] in
+                guard let self, observedPlayer === self.player else { return }
+                switch observedPlayer.timeControlStatus {
+                case .playing:
+                    self.markPlaying()
+                case .waitingToPlayAtSpecifiedRate:
+                    if !self.isPlaying { self.isBuffering = true }
+                case .paused:
+                    break
+                @unknown default:
+                    break
                 }
             }
         }
@@ -298,23 +319,10 @@ final class AudioPlayerService: NSObject, ObservableObject {
             }
         }
 
-        let timeControlObservation = item.observe(\.timeControlStatus, options: [.new]) { [weak self] observedItem, _ in
-            Task { @MainActor [weak self] in
-                guard let self, observedItem === self.playerItem else { return }
-                switch observedItem.timeControlStatus {
-                case .playing:
-                    self.markPlaying()
-                case .waitingToPlayAtSpecifiedRate:
-                    if !self.isPlaying { self.isBuffering = true }
-                case .paused:
-                    break
-                @unknown default:
-                    break
-                }
-            }
-        }
-
-        itemObservations = [statusObservation, timeControlObservation]
+        // Начало звука и буферизация отслеживаются через AVPlayer.timeControlStatus
+        // (наблюдатель создаётся один раз в setupPlayer) — у AVPlayerItem такого
+        // свойства нет, поэтому на item остаётся только статус загрузки.
+        itemObservations = [statusObservation]
 
         endObserver = NotificationCenter.default.addObserver(
             forName: AVPlayerItem.didPlayToEndTimeNotification,
@@ -340,10 +348,12 @@ final class AudioPlayerService: NSObject, ObservableObject {
     }
 
     private func loadItemDuration(_ item: AVPlayerItem) {
+        let asset = item.asset
         Task { [weak self] in
             var seconds: Double?
             do {
-                let cmDuration = try await item.load(.duration)
+                // Метод load(_:) есть у AVAsset (iOS 15+), у AVPlayerItem его нет.
+                let cmDuration = try await asset.load(.duration)
                 if cmDuration.isNumeric, cmDuration.seconds.isFinite, cmDuration.seconds > 0 {
                     seconds = cmDuration.seconds
                 }
