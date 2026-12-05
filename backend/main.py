@@ -656,7 +656,7 @@ def extract_stream_soundcloud(sc_id: str) -> dict:
 
 def _fetch_youtube_title(video_id: str) -> str:
     """Название трека через oEmbed YouTube — этот эндпоинт не блокируется
-    даже тогда, когда player API закрыт «Sign in to confirm you're not a bot».«"""
+    даже тогда, когда player API закрыт «Sign in to confirm you're not a bot»."""
     with httpx.Client(follow_redirects=True, timeout=10) as client:
         resp = client.get(
             "https://www.youtube.com/oembed",
