@@ -80,16 +80,20 @@ private struct HighResCover: View {
     @State private var image: UIImage?
 
     var body: some View {
-        if let image {
-            Image(uiImage: image)
-                .resizable()
-                .aspectRatio(contentMode: .fill)
-        } else {
-            ZStack {
-                Rectangle().fill(Color.white.opacity(0.08))
-                Image(systemName: "music.note")
-                    .font(.system(size: size * 0.35))
-                    .foregroundStyle(.secondary)
+        // Важно: if/else внутри Group — модификатор .task обязан висеть
+        // на конкретном view, иначе компилятор видит «Any has no member».
+        Group {
+            if let image {
+                Image(uiImage: image)
+                    .resizable()
+                    .aspectRatio(contentMode: .fill)
+            } else {
+                ZStack {
+                    Rectangle().fill(Color.white.opacity(0.08))
+                    Image(systemName: "music.note")
+                        .font(.system(size: size * 0.35))
+                        .foregroundStyle(.secondary)
+                }
             }
         }
         .task(id: primary) {
