@@ -10,6 +10,7 @@ import SwiftUI
 
 struct PlayerView: View {
     @ObservedObject private var player = AppServices.shared.player
+    @ObservedObject private var library = AppServices.shared.library
     @Environment(\.dismiss) private var dismiss
 
     @State private var isSeekEditing = false
@@ -29,6 +30,10 @@ struct PlayerView: View {
 
             seekSection
             controls
+
+            if let track = player.currentTrack {
+                auxControls(for: track)
+            }
 
             Spacer(minLength: 0)
 
@@ -104,6 +109,37 @@ struct PlayerView: View {
                 .lineLimit(1)
         }
         .padding(.horizontal, 8)
+    }
+
+    // MARK: Повтор и избранное
+
+    /// Кнопки под управлением: добавить играющий трек в избранное
+    /// и включить его повтор.
+    private func auxControls(for track: Track) -> some View {
+        HStack {
+            Button {
+                library.toggleFavorite(track)
+            } label: {
+                Image(systemName: library.isFavorite(track) ? "star.fill" : "star")
+                    .font(.title3)
+                    .foregroundStyle(library.isFavorite(track) ? Theme.accent : Color.secondary)
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel(library.isFavorite(track) ? "Убрать из избранного" : "В избранное")
+
+            Spacer()
+
+            Button {
+                player.toggleRepeat()
+            } label: {
+                Image(systemName: player.isRepeatTrackEnabled ? "repeat.1" : "repeat")
+                    .font(.title3)
+                    .foregroundStyle(player.isRepeatTrackEnabled ? Theme.accent : Color.secondary)
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("Повтор трека")
+        }
+        .padding(.top, 12)
     }
 
     // MARK: Перемотка
