@@ -4,7 +4,8 @@
 //
 //  Настройки: сервер аудио (Backend URL), источники музыки (зеркала
 //  Piped/Invidious, ключ YouTube Data API), ИИ-диджей (провайдер, ключ,
-//  модель) и оффлайн-кэш аудио. Ключи хранятся локально.
+//  модель), оффлайн-кэш аудио и статистика прослушивания. Ключи хранятся
+//  локально.
 //
 
 import SwiftUI
@@ -52,6 +53,7 @@ struct SettingsView: View {
                 invidiousSection
                 aiSection
                 cacheSection
+                statsSection
                 infoSection
             }
             .navigationTitle("Настройки")
@@ -187,6 +189,7 @@ struct SettingsView: View {
                 .textInputAutocapitalization(.never)
 
             TextField("Модель: \(provider.defaultModel)", text: $modelName)
+                .keyboardType(.URL)
                 .autocorrectionDisabled()
                 .textInputAutocapitalization(.never)
 
@@ -288,6 +291,22 @@ struct SettingsView: View {
         }
     }
 
+    // MARK: Статистика прослушивания
+
+    private var statsSection: some View {
+        Section {
+            NavigationLink {
+                StatsView()
+            } label: {
+                Label("Статистика прослушивания", systemImage: "chart.bar.xaxis")
+            }
+        } header: {
+            Text("Активность")
+        } footer: {
+            Text("Сколько включалось и сколько звучало, любимые треки и график за неделю. Всё считается на устройстве и никуда не отправляется.")
+        }
+    }
+
     // MARK: О приложении
 
     private var infoSection: some View {
@@ -309,8 +328,8 @@ struct SettingsView: View {
     }
 
     private var appVersion: String {
-        let version = Bundle.main.infoDictionary? ["CFBundleShortVersionString"] as? String ?? "1.0"
-        let build = Bundle.main.infoDictionary? ["CFBundleVersion"] as? String ?? "1"
+        let version = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.0"
+        let build = Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "1"
         return "\(version) (\(build))"
     }
 
@@ -378,14 +397,14 @@ struct SettingsView: View {
     private var composedConfiguration: AIConfiguration {
         AIConfiguration(
             provider: provider,
-            apiKey: apiKey.trimmingCharacters(in: .whitespacesAndNewlines),
-            baseURL: baseURL.trimmingCharacters(in: .whitespacesAndNewlines),
-            model: modelName.trimmingCharacters(in: .whitespacesAndNewlines)
+            apiKey: apiKey.trimmingCharacters(in: .whitespaces),
+            baseURL: baseURL.trimmingCharacters(in: .whitespaces),
+            model: modelName.trimmingCharacters(in: .whitespaces)
         )
     }
 
     private func saveConfiguration() {
-        guard !apiKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+        guard !apiKey.trimmingCharacters(in: .whitespaces).isEmpty else {
             errorMessage = "Укажи API-ключ провайдера."
             return
         }
