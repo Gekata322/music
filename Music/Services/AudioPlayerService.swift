@@ -10,13 +10,15 @@
 //      (AudioCacheService, до 1 ГБ LRU) и при повторном включении играют
 //      мгновенно — локальный файл, без сети и без сервера;
 //    - prefetch: на ~70% текущего трека заранее просим сервер извлечь
-//      следующий — переключение очереди происходит без паузы;
+//      следующий — переключение очереди происходит без паузы; треки, которые
+//      пользователь добавил в очередь «руками», извлекаются сразу;
 //    - таймаут старта адаптивный: холодный Render просыпается до минуты,
 //      поэтому кандидату своего сервера даётся 60 секунд, зеркалам — 15;
 //    - кандидаты потока пробуются по очереди: сбой или таймаут старта —
 //      переключение на следующий URL, затем на резервный резолвер (зеркала);
 //    - фоновое воспроизведение (UIBackgroundModes: audio), Now Playing на
-//      экране блокировки, команды гарнитуры через MPRemoteCommandCenter;
+//      экране блокировки (обложка в максимальном разрешении), команды
+//      гарнитуры через MPRemoteCommandCenter;
 //    - автопереход к следующему треку по окончании currentItem.
 //
 
@@ -112,7 +114,11 @@ final class AudioPlayerService: NSObject, ObservableObject {
 
     private func setupPlayer() {
         let newPlayer = AVPlayer()
-        newPlayer.automaticallyWaitsToMinimizeStalling = true
+        // Старт без ожидания полного буфера: воспроизведение начинается, как
+        // только пришли первые данные — трек включается почти мгновенно.
+        // Возможная краткая подгрузка в середине трека менее заметна, чем
+        // лишние секунды ожидания перед стартом.
+        newPlayer.automaticallyWaitsToMinimizeStalling = false
 
         // Периодический наблюдатель времени — один на весь жизненный цикл плеера.
         let interval = CMTime(seconds: 0.5, preferredTimescale: 600)
@@ -176,6 +182,9 @@ final class AudioPlayerService: NSObject, ObservableObject {
         }
         updated.insert(track, at: min(queueIndex + 1, updated.count))
         queue = updated
+        // Трек следующий в очереди — извлекаем его на сервере сразу, чтобы
+        // переключение произошло без паузы на извлечение.
+        prefetchTrack(track)
     }
 
     func appendToQueue(_ track: Track) {
@@ -185,6 +194,7 @@ final class AudioPlayerService: NSObject, ObservableObject {
         }
         guard !queue.contains(where: { $0.videoId == track.videoId }) else { return }
         queue.append(track)
+        prefetchTrack(track)
     }
 
     func togglePlayPause() {
@@ -445,8 +455,15 @@ final class AudioPlayerService: NSObject, ObservableObject {
         guard currentTime >= duration * 0.7 else { return }
         didPrefetchNext = true
         guard let next = queue[safe: queueIndex + 1] else { return }
-        guard audioCache?.cachedFile(for: next.videoId) == nil else { return }
-        prefetcher?(next)
+        prefetchTrack(next)
+    }
+
+    /// Извлечение трека на сервере заранее: треки, добавленные в очередь «руками»
+    /// или стоящие следующими, прогреваются сразу, а не в момент переключения.
+    /// Ошибки глушатся внутри prefetcher-замыкания и в prefetchStream.
+    private func prefetchTrack(_ track: Track) {
+        guard audioCache?.cachedFile(for: track.videoId) == nil else { return }
+        prefetcher?(track)
     }
 
     private func advanceToNextCandidate(reason: String?) {
@@ -629,10 +646,6 @@ final class AudioPlayerService: NSObject, ObservableObject {
     // MARK: Now Playing
 
     private func loadArtwork(for track: Track) {
-        guard let urlString = track.thumbnailURL,
-              !urlString.isEmpty,
-              let url = URL(string: urlString) else { return }
-
         if let cached = artworkCache[track.videoId] {
             artwork = Self.makeArtwork(from: cached)
             updateNowPlayingInfo()
@@ -642,8 +655,7 @@ final class AudioPlayerService: NSObject, ObservableObject {
         artworkTask?.cancel()
         artworkTask = Task { [weak self] in
             guard let self else { return }
-            if let (data, _) = try? await URLSession.shared.data(from: url),
-               let image = UIImage(data: data) {
+            if let image = await self.fetchArtworkImage(for: track) {
                 guard !Task.isCancelled else { return }
                 self.artworkCache[track.videoId] = image
                 if self.currentTrack?.videoId == track.videoId {
@@ -652,6 +664,23 @@ final class AudioPlayerService: NSObject, ObservableObject {
                 }
             }
         }
+    }
+
+    /// Скачивает обложку для Now Playing: сначала максимальное разрешение
+    /// (maxresdefault 1280×720 / SoundCloud t500x500), при неудаче или серой
+    /// заглушке 120×90 — исходная ссылка.
+    private func fetchArtworkImage(for track: Track) async -> UIImage? {
+        let originalURL = track.thumbnailURL.flatMap(URL.init(string:))
+        if let highResURL = track.highResThumbnailURL,
+           highResURL != originalURL,
+           let (data, _) = try? await URLSession.shared.data(from: highResURL),
+           let image = UIImage(data: data),
+           image.size.width >= 200 {
+            return image
+        }
+        guard let originalURL,
+              let (data, _) = try? await URLSession.shared.data(from: originalURL) else { return nil }
+        return UIImage(data: data)
     }
 
     private static func makeArtwork(from image: UIImage) -> MPMediaItemArtwork {
