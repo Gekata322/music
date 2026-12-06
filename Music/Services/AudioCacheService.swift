@@ -41,17 +41,24 @@ final class AudioCacheService {
     /// Локальный файл трека, если он уже в кэше и валиден по размеру.
     /// Заодно обновляет дату доступа — LRU вытесняет давно не игравшие треки.
     func cachedFile(for videoId: String) -> URL? {
-        queue.sync {
-            let url = fileURL(for: videoId)
-            let attributes = try? FileManager.default.attributesOfItem(atPath: url.path)
-            let size = (attributes?[.size] as? NSNumber)?.uint64Value ?? 0
-            guard size >= Self.minValidFileSize else {
-                try? FileManager.default.removeItem(at: url) // битый/недокачанный — убираем
-                return nil
-            }
-            try? FileManager.default.setModificationDate(Date(), ofItemAtPath: url.path)
-            return url
+        // Тело вынесено в отдельный метод: замыкание queue.sync, внутри guard
+        // которого стоит return nil, не компилируется — тип результата такого
+        // замыкания Swift выводит как URL (не Optional) и отклоняет литерал
+        // nil ('nil' is not compatible with closure result type).
+        queue.sync { cachedFileUnchecked(for: videoId) }
+    }
+
+    /// Вызывается только внутри queue.sync (см. cachedFile(for:)).
+    private func cachedFileUnchecked(for videoId: String) -> URL? {
+        let url = fileURL(for: videoId)
+        let attributes = try? FileManager.default.attributesOfItem(atPath: url.path)
+        let size = (attributes?[.size] as? NSNumber)?.uint64Value ?? 0
+        guard size >= Self.minValidFileSize else {
+            try? FileManager.default.removeItem(at: url) // битый/недокачанный — убираем
+            return nil
         }
+        try? FileManager.default.setModificationDate(Date(), ofItemAtPath: url.path)
+        return url
     }
 
     /// Есть ли трек в оффлайн-кэше.
