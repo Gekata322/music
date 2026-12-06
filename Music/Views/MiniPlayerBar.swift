@@ -34,7 +34,9 @@ struct MiniPlayerBar: View {
             .frame(height: 3)
 
             HStack(spacing: 12) {
-                TrackCover(url: track.thumbnailURL.flatMap(URL.init(string:)), size: 42)
+                // Компактная обложка (mqdefault / t200x200): мини-плеер
+                // появляется быстрее, 42pt маленькое разрешение не отличить.
+                TrackCover(url: track.smallThumbnailURL, size: 42)
 
                 VStack(alignment: .leading, spacing: 2) {
                     Text(track.title)

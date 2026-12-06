@@ -74,6 +74,37 @@ struct Track: Codable, Identifiable, Hashable {
         }
         return url
     }
+
+    /// Обложка для списков: YouTube mqdefault (320×180) или SoundCloud
+    /// t200x200. В разы меньше по весу, чем maxresdefault, — поиск,
+    /// медиатека и мини-плеер грузятся и скроллятся заметно быстрее,
+    /// а 320px на строку списка на глаз не отличить от 1280px.
+    var smallThumbnailURL: URL? {
+        guard let urlString = thumbnailURL, !urlString.isEmpty else { return nil }
+        return Self.smallThumbnailURL(fromString: urlString)
+    }
+
+    /// Строит ссылку на компактное превью из любого варианта: i.ytimg.com/vi/…,
+    /// /vi_webp/…, прокси Piped/Invidious, SoundCloud. Из пути достаём id
+    /// видео и подставляем маленький вариант на CDN. Разобрать не удалось —
+    /// возвращаем исходную ссылку.
+    static func smallThumbnailURL(fromString urlString: String) -> URL? {
+        if urlString.contains("sndcdn.com") {
+            let upgraded = urlString.replacingOccurrences(of: "-large.jpg", with: "-t200x200.jpg")
+            return URL(string: upgraded) ?? URL(string: urlString)
+        }
+        guard let url = URL(string: urlString) else { return nil }
+        let components = url.pathComponents
+        if let viIndex = components.firstIndex(where: { $0 == "vi" || $0 == "vi_webp" }),
+           viIndex + 1 < components.count {
+            let videoId = components[viIndex + 1]
+            let isYouTubeId = videoId.range(of: "^[A-Za-z0-9_-]{11}$", options: .regularExpression) != nil
+            if isYouTubeId {
+                return URL(string: "https://i.ytimg.com/vi/\(videoId)/mqdefault.jpg")
+            }
+        }
+        return url
+    }
 }
 
 // MARK: - Вспомогательные расширения

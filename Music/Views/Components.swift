@@ -136,7 +136,9 @@ struct TrackRow: View {
                     .frame(width: 22)
             }
 
-            TrackCover(url: track.thumbnailURL.flatMap(URL.init(string:)))
+            // Компактная обложка для списков (mqdefault / t200x200): быстрый
+            // скролл и в разы меньше трафика, чем maxres на каждую строку.
+            TrackCover(url: track.smallThumbnailURL)
 
             VStack(alignment: .leading, spacing: 3) {
                 Text(track.title)
