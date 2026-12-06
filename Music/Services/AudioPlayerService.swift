@@ -13,7 +13,8 @@
 //      докачивается в оффлайн-кэш устройства — переключение происходит
 //      мгновенно с локального файла; трек за ним (+2) заранее извлекается
 //      на сервере на ~70% текущего; треки, добавленные в очередь «руками»
-//      («Следующим»), качаются сразу;
+//      («Следующим»), качаются сразу; обложка следующего трека тоже
+//      скачивается заранее — Now Playing показывает её мгновенно;
 //    - таймаут старта адаптивный: холодный Render просыпается до минуты,
 //      поэтому кандидату своего сервера даётся 60 секунд, зеркалам — 15;
 //    - кандидаты потока пробуются по очереди: сбой или таймаут старта —
@@ -61,7 +62,13 @@ final class AudioPlayerService: NSObject, ObservableObject {
     private var routeChangeObserver: NSObjectProtocol?
 
     private var artwork: MPMediaItemArtwork?
-    private var artworkCache: [String: UIImage] = [:]
+    /// NSCache автоматически выгружает обложки при нехватке памяти: длинная
+    /// сессия с предзагрузкой не раздувает RAM (каждая maxres-обложка ~3-4 МБ).
+    private let artworkCache = NSCache<NSString, UIImage>()
+    /// Задача и счётчик предзагрузки обложек очереди (отдельно от обложки
+    /// текущего трека, чтобы не отменять друг друга).
+    private var artworkPrefetchTask: Task<Void, Never>?
+    private var prefetchedArtworkIds: Set<String> = []
 
     private var streamResolver: ((String) async throws -> [URL])?
     private var fallbackStreamResolver: ((String) async throws -> [URL])?
@@ -499,6 +506,9 @@ final class AudioPlayerService: NSObject, ObservableObject {
     /// файл целиком (одновременно это прогревает сервер — извлечение готово).
     /// Ошибки глушатся: предзагрузка никогда не ломает воспроизведение.
     private func preloadIntoCache(_ track: Track) {
+        // Обложка качается заранее: при переключении Now Playing покажет
+        // максимальное разрешение мгновенно, без сетевой паузы.
+        prefetchArtwork(for: track)
         guard let audioCache, let resolver = streamResolver else { return }
         guard audioCache.cachedFile(for: track.videoId) == nil else { return }
         guard !cachingVideoIds.contains(track.videoId) else { return }
@@ -720,7 +730,7 @@ final class AudioPlayerService: NSObject, ObservableObject {
     // MARK: Now Playing
 
     private func loadArtwork(for track: Track) {
-        if let cached = artworkCache[track.videoId] {
+        if let cached = artworkCache.object(forKey: track.videoId as NSString) {
             artwork = Self.makeArtwork(from: cached)
             updateNowPlayingInfo()
             return
@@ -731,12 +741,27 @@ final class AudioPlayerService: NSObject, ObservableObject {
             guard let self else { return }
             if let image = await self.fetchArtworkImage(for: track) {
                 guard !Task.isCancelled else { return }
-                self.artworkCache[track.videoId] = image
+                self.artworkCache.setObject(image, forKey: track.videoId as NSString)
                 if self.currentTrack?.videoId == track.videoId {
                     self.artwork = Self.makeArtwork(from: image)
                     self.updateNowPlayingInfo()
                 }
             }
+        }
+    }
+
+    /// Обложка трека из очереди скачивается заранее (вместе с фон-докачкой
+    /// самого трека): когда очередь до него дойдёт, Now Playing сразу покажет
+    /// картинку в максимальном разрешении, без сетевой паузы. Ошибки глушатся —
+    /// предзагрузка не ломает воспроизведение.
+    private func prefetchArtwork(for track: Track) {
+        guard prefetchedArtworkIds.insert(track.videoId).inserted else { return }
+        guard artworkCache.object(forKey: track.videoId as NSString) == nil else { return }
+        artworkPrefetchTask?.cancel()
+        artworkPrefetchTask = Task { [weak self] in
+            guard let self, let image = await self.fetchArtworkImage(for: track) else { return }
+            guard !Task.isCancelled else { return }
+            self.artworkCache.setObject(image, forKey: track.videoId as NSString)
         }
     }
 
