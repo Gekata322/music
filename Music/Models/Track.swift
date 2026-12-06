@@ -42,6 +42,38 @@ struct Track: Codable, Identifiable, Hashable {
         if cleanArtist.isEmpty { return title }
         return "\(cleanArtist) \(title)"
     }
+
+    // MARK: Обложки
+
+    /// Обложка в максимальном разрешении: YouTube maxresdefault (1280×720)
+    /// или SoundCloud t500x500. Нужна для полноэкранного плеера и экрана
+    /// блокировки, где сжатое превью заметно «мылится».
+    var highResThumbnailURL: URL? {
+        guard let urlString = thumbnailURL, !urlString.isEmpty else { return nil }
+        return Self.highResThumbnailURL(fromString: urlString)
+    }
+
+    /// Строит ссылку на максимальное разрешение из любого варианта превью:
+    /// i.ytimg.com/vi/…, /vi_webp/…, прокси Piped/Invidious, SoundCloud.
+    /// Из пути достаём id видео и строим канонический URL на CDN YouTube.
+    /// Разобрать не удалось — возвращаем исходную ссылку.
+    static func highResThumbnailURL(fromString urlString: String) -> URL? {
+        if urlString.contains("sndcdn.com") {
+            let upgraded = urlString.replacingOccurrences(of: "-large.jpg", with: "-t500x500.jpg")
+            return URL(string: upgraded) ?? URL(string: urlString)
+        }
+        guard let url = URL(string: urlString) else { return nil }
+        let components = url.pathComponents
+        if let viIndex = components.firstIndex(where: { $0 == "vi" || $0 == "vi_webp" }),
+           viIndex + 1 < components.count {
+            let videoId = components[viIndex + 1]
+            let isYouTubeId = videoId.range(of: "^[A-Za-z0-9_-]{11}$", options: .regularExpression) != nil
+            if isYouTubeId {
+                return URL(string: "https://i.ytimg.com/vi/\(videoId)/maxresdefault.jpg")
+            }
+        }
+        return url
+    }
 }
 
 // MARK: - Вспомогательные расширения
