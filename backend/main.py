@@ -30,6 +30,11 @@ FastAPI + yt-dlp + pytubefix:
     причиной по каждому движку, а не безликий 404.
   - 30-секундные preview-версии SoundCloud отфильтровываются по длительности —
     в поиске и в фолбэке участвуют только полные треки.
+  - Скорость: поиск выполняет YouTube и SoundCloud ПАРАЛЛЕЛЬНО (итоговое время
+    ≈ самому медленному источнику, а не сумме), извлечения разных треков идут
+    одновременно (до 3, блокировка по videoId), а проксирование переиспользует
+    keep-alive соединения — AVPlayer не платит TLS-handshake за каждый
+    HEAD/GET/Range запрос.
 """
 
 import asyncio
@@ -41,6 +46,8 @@ import shutil
 import tempfile
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import asynccontextmanager
 from functools import lru_cache
 from typing import Any, Optional
 from urllib.parse import urljoin
@@ -52,7 +59,7 @@ from fastapi.responses import RedirectResponse, StreamingResponse
 
 # ---------------------------------------------------------------- Настройки
 
-APP_VERSION = "1.3.1"
+APP_VERSION = "1.4.0"
 
 STREAM_TTL_SECONDS = 2 * 60 * 60      # кэш прямых ссылок на аудиопоток — 2 часа
 NEGATIVE_TTL_SECONDS = 30             # короткий кэш неудачных извлечений — 30 сек
@@ -207,7 +214,25 @@ SEARCH_CACHE = TTLCache(SEARCH_TTL_SECONDS)
 YOUTUBE_BLOCKED = TTLCache(YOUTUBE_BLOCK_TTL_SECONDS, max_entries=1)
 _YT_BLOCK_KEY = "youtube:player-api"
 
-_EXTRACT_LOCK = threading.Lock()
+# Блокировки извлечения: по одной на videoId — одинаковый трек не извлекается
+# дважды параллельно, но РАЗНЫЕ треки (текущий и предзагружаемый следующий)
+# больше не ждут друг друга, как это было с одним глобальным локом. Семафор
+# ограничивает число одновременных извлечений, чтобы предзагрузка очереди
+# не устроила лавину запросов к YouTube.
+_KEY_LOCKS: dict[str, threading.Lock] = {}
+_KEY_LOCKS_GUARD = threading.Lock()
+_MAX_PARALLEL_EXTRACTS = 3
+_EXTRACT_SLOTS = threading.Semaphore(_MAX_PARALLEL_EXTRACTS)
+
+
+def _key_lock(video_id: str) -> threading.Lock:
+    """Блокировка извлечения для конкретного трека (создаётся лениво)."""
+    with _KEY_LOCKS_GUARD:
+        lock = _KEY_LOCKS.get(video_id)
+        if lock is None:
+            lock = threading.Lock()
+            _KEY_LOCKS[video_id] = lock
+        return lock
 
 
 def mark_youtube_blocked(reason: str = "bot-check") -> None:
@@ -428,23 +453,36 @@ def _merge_search_results(youtube: list[dict], soundcloud: list[dict], limit: in
 def search_sync(query: str, limit: int) -> list[dict]:
     """Объединённый поиск: YouTube (ytsearch) + SoundCloud (scsearch).
 
-    Источники независимы: если один упал (лимиты, блокировка), второй
-    заполняет выдачу целиком. Полный провал обоих — RuntimeError."""
+    Оба источника запускаются ПАРАЛЛЕЛЬНО в двух потоках: общее время поиска
+    ≈ самому медленному источнику, а не сумме обоих. Источники независимы:
+    если один упал (лимиты, блокировка), второй заполняет выдачу целиком.
+    Полный провал обоих — RuntimeError."""
     youtube: list[dict] = []
     soundcloud: list[dict] = []
     yt_error = ""
     sc_error = ""
 
-    try:
-        youtube = _search_youtube(query, limit)
-    except Exception as exc:
-        yt_error = _short_error(exc)
-        log.warning("поиск YouTube не удался: %s", yt_error)
-    try:
-        soundcloud = _search_soundcloud(query, limit)
-    except Exception as exc:
-        sc_error = _short_error(exc)
-        log.warning("поиск SoundCloud не удался: %s", sc_error)
+    def run_youtube() -> None:
+        nonlocal youtube, yt_error
+        try:
+            youtube = _search_youtube(query, limit)
+        except Exception as exc:
+            yt_error = _short_error(exc)
+            log.warning("поиск YouTube не удался: %s", yt_error)
+
+    def run_soundcloud() -> None:
+        nonlocal soundcloud, sc_error
+        try:
+            soundcloud = _search_soundcloud(query, limit)
+        except Exception as exc:
+            sc_error = _short_error(exc)
+            log.warning("поиск SoundCloud не удался: %s", sc_error)
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        yt_future = pool.submit(run_youtube)
+        sc_future = pool.submit(run_soundcloud)
+        yt_future.result()
+        sc_future.result()
 
     if not youtube and not soundcloud:
         raise RuntimeError(
@@ -796,7 +834,12 @@ def extract_stream_sync(video_id: str) -> dict:
 
 
 def get_stream_info(video_id: str, force_refresh: bool = False) -> dict:
-    """Прямая ссылка с кэшем на 2 часа."""
+    """Прямая ссылка с кэшем на 2 часа.
+
+    Извлечение синхронизируется по videoId: один и тот же трек не извлекается
+    дважды параллельно (двойная проверка кэша под локом), а разные треки —
+    например, текущий и предзагружаемый следующий — не ждут друг друга.
+    Семафор ограничивает число одновременных извлечений сверху."""
     if not force_refresh:
         cached = STREAM_CACHE.get(video_id)
         if cached:
@@ -805,7 +848,7 @@ def get_stream_info(video_id: str, force_refresh: bool = False) -> dict:
         if failed:
             raise StreamExtractionError(str(failed))
 
-    with _EXTRACT_LOCK:
+    with _key_lock(video_id), _EXTRACT_SLOTS:
         if not force_refresh:
             cached = STREAM_CACHE.get(video_id)
             if cached:
@@ -833,7 +876,17 @@ def _pytubefix_version() -> Optional[str]:
 
 # ---------------------------------------------------------------- Приложение
 
-app = FastAPI(title="Music Backend", version=APP_VERSION)
+@asynccontextmanager
+async def lifespan(_: FastAPI):
+    """При остановке сервера закрываем общий upstream-клиент с его пулом соединений."""
+    global _UPSTREAM_CLIENT
+    yield
+    if _UPSTREAM_CLIENT is not None:
+        await _UPSTREAM_CLIENT.aclose()
+        _UPSTREAM_CLIENT = None
+
+
+app = FastAPI(title="Music Backend", version=APP_VERSION, lifespan=lifespan)
 
 
 def validate_video_id(video_id: str) -> str:
@@ -959,6 +1012,24 @@ PASSTHROUGH_HEADERS = (
 
 HLS_URI_RE = re.compile(r'URI="([^"]+)"')
 
+# Общий клиент с пулом keep-alive соединений: AVPlayer на каждый трек выполняет
+# HEAD, затем GET и далее Range-дочитки — с общим клиентом все они идут по уже
+# установленному TLS-соединению, без нового handshake на каждый запрос (на
+# Render это экономит 0.2-0.5 с на каждый запрос к CDN).
+_UPSTREAM_CLIENT: Optional[httpx.AsyncClient] = None
+
+
+def upstream_client() -> httpx.AsyncClient:
+    """Ленивый общий AsyncClient для проксирования (создаётся один раз)."""
+    global _UPSTREAM_CLIENT
+    if _UPSTREAM_CLIENT is None:
+        _UPSTREAM_CLIENT = httpx.AsyncClient(
+            follow_redirects=True,
+            timeout=httpx.Timeout(20.0, read=120.0),
+            limits=httpx.Limits(max_connections=32, max_keepalive_connections=8),
+        )
+    return _UPSTREAM_CLIENT
+
 
 def _rewrite_hls_playlist(text: str, base_url: str) -> str:
     """Переписывает относительные URI сегментов HLS-плейлиста в абсолютные,
@@ -1002,10 +1073,9 @@ async def proxy_audio(video_id: str, info: dict, request: Request) -> Any:
     if range_header and not is_hls:
         headers["Range"] = range_header
 
-    client = httpx.AsyncClient(
-        follow_redirects=True,
-        timeout=httpx.Timeout(20.0, read=120.0),
-    )
+    # Общий клиент: keep-alive соединения переиспользуются между запросами
+    # (HEAD -> GET -> Range-дочитки одного трека и между разными треками).
+    client = upstream_client()
     try:
         req = client.build_request("GET", upstream_url, headers=headers)
         upstream = await client.send(req, stream=True)
@@ -1025,13 +1095,11 @@ async def proxy_audio(video_id: str, info: dict, request: Request) -> Any:
             req = client.build_request("GET", upstream_url, headers=headers)
             upstream = await client.send(req, stream=True)
     except Exception as exc:
-        await client.aclose()
         raise HTTPException(status_code=502, detail=f"Аудиопоток недоступен: {exc}")
 
     if upstream.status_code >= 400:
         code = upstream.status_code
         await upstream.aclose()
-        await client.aclose()
         raise HTTPException(status_code=502, detail=f"Источник аудио вернул HTTP {code}")
 
     content_type = (upstream.headers.get("content-type") or "").lower()
@@ -1041,13 +1109,13 @@ async def proxy_audio(video_id: str, info: dict, request: Request) -> Any:
         playlist_bytes = await upstream.aread()
         base_url = str(upstream.url)
         status_code = upstream.status_code
+        content_type_header = upstream.headers.get("content-type")
         await upstream.aclose()
-        await client.aclose()
         rewritten = _rewrite_hls_playlist(playlist_bytes.decode("utf-8", errors="replace"),
                                           base_url)
         payload = rewritten.encode("utf-8")
         response_headers = {
-            "Content-Type": upstream.headers.get("content-type")
+            "Content-Type": content_type_header
                             or "application/vnd.apple.mpegurl",
             "Content-Length": str(len(payload)),
             "Cache-Control": "no-store",
@@ -1072,7 +1140,6 @@ async def proxy_audio(video_id: str, info: dict, request: Request) -> Any:
     if request.method == "HEAD":
         status_code = 200 if upstream.status_code == 206 else upstream.status_code
         await upstream.aclose()
-        await client.aclose()
         return Response(status_code=status_code, headers=response_headers)
 
     async def byte_iterator():
@@ -1081,7 +1148,6 @@ async def proxy_audio(video_id: str, info: dict, request: Request) -> Any:
                 yield chunk
         finally:
             await upstream.aclose()
-            await client.aclose()
 
     return StreamingResponse(
         byte_iterator(),
