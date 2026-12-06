@@ -72,7 +72,10 @@ struct PlayerView: View {
     // MARK: Обложка и названия
 
     private func artwork(for track: Track) -> some View {
-        TrackCover(url: track.thumbnailURL.flatMap(URL.init(string:)), size: 300)
+        // Обложка в максимальном разрешении: в полный экран сжатое превью
+        // (320px) заметно мылится, поэтому сначала грузим maxresdefault
+        // (1280×720), при неудаче — исходную ссылку.
+        TrackCover(url: track.thumbnailURL.flatMap(URL.init(string:)), size: 300, highRes: true)
             .shadow(color: .black.opacity(0.5), radius: 18, y: 8)
             .padding(.vertical, 16)
     }
