@@ -142,8 +142,12 @@ final class AIDJViewModel: ObservableObject {
                 for (index, suggestion) in generated.tracks.enumerated() {
                     statusLine = "Ищем \(index + 1)/\(total): \(suggestion.artist) — \(suggestion.title)"
                     do {
-                        let results = try await youTube.search("\(suggestion.artist) \(suggestion.title)")
-                        if let best = results.first {
+                        let query = [suggestion.artist, suggestion.title]
+                            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                            .filter { !$0.isEmpty }
+                            .joined(separator: " ")
+                        let results = try await youTube.search(query)
+                        if let best = Self.bestMatch(for: suggestion, in: results) {
                             found.append(best)
                         } else {
                             missed += 1
@@ -173,6 +177,57 @@ final class AIDJViewModel: ObservableObject {
                 phase = .idle
             }
         }
+    }
+
+    // MARK: Подбор лучшего совпадения
+
+    /// Из выдачи поиска выбираем трек, точнее всего совпадающий с идеей ИИ:
+    /// первым результатом часто оказывается кавер, ремикс или «live»-версия.
+    private static func bestMatch(for suggestion: AITrackSuggestion, in results: [Track]) -> Track? {
+        guard let first = results.first else { return nil }
+        let targetTitle = Self.normalized(suggestion.title)
+        guard !targetTitle.isEmpty else { return first }
+        let targetArtist = Self.normalized(suggestion.artist)
+
+        var best = first
+        var bestScore = Int.min
+        for track in results {
+            let title = Self.normalized(track.title)
+            guard !title.isEmpty else { continue }
+
+            var score = 0
+            if title == targetTitle {
+                score += 10
+            } else if title.contains(targetTitle) || targetTitle.contains(title) {
+                score += 6
+            }
+
+            let artist = Self.normalized(track.artist)
+            if !targetArtist.isEmpty,
+               artist.contains(targetArtist) || targetArtist.contains(artist) {
+                score += 4
+            }
+
+            // Штрафуем версии, которые почти наверняка не то, что просил ИИ.
+            for marker in ["live", "cover", "karaoke", "remix", "instrumental", "nightcore", "8d"] where title.contains(marker) {
+                score -= 4
+            }
+
+            if score > bestScore {
+                bestScore = score
+                best = track
+            }
+        }
+        return best
+    }
+
+    /// Нормализация строки: нижний регистр, без диакритики и пунктуации —
+    /// чтобы «Странный × Случай» и «странный случай» сравнивались одинаково.
+    private static func normalized(_ value: String) -> String {
+        value.lowercased()
+            .folding(options: .diacriticInsensitive, locale: nil)
+            .components(separatedBy: CharacterSet.alphanumerics.inverted)
+            .joined()
     }
 
     // MARK: Действия с результатом
