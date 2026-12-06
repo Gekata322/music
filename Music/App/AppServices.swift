@@ -27,6 +27,10 @@ final class AppServices {
     /// Оффлайн-кэш прослушанных треков (до 1 ГБ, LRU) на диске устройства.
     let audioCache = AudioCacheService()
 
+    /// Статистика прослушивания: включения, время звучания, топ треков
+    /// (JSON на устройстве, никуда не отправляется).
+    let stats = ListeningStatsService()
+
     /// Пинг «Сервера аудио» каждые 4 минуты, пока приложение на переднем плане:
     /// Render/Koyeb усыпляет инстанс без трафика, и без прогрева первый Play
     /// ждал бы пробуждение сервера до минуты.
@@ -51,6 +55,7 @@ final class AppServices {
             historyRecorder: { track in
                 libraryStore.addToHistory(track)
             },
+            stats: stats,
             audioCache: audioCache,
             prefetcher: { track in
                 // На ~70% текущего трека заранее извлекаем следующий на сервере —

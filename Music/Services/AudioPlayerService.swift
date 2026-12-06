@@ -23,7 +23,10 @@
 //      экране блокировки (обложка в максимальном разрешении), команды
 //      гарнитуры через MPRemoteCommandCenter;
 //    - автопереход к следующему треку по окончании currentItem,
-//      с включённым повтором — трек начинается заново.
+//      с включённым повтором — трек начинается заново;
+//    - статистика прослушивания: первое реальное звучание трека считается
+//      «включением», каждые 0.5 с реального звука добавляются в статистику —
+//      паузы, буферизация и неудачные запуски в счёт не идут.
 //
 
 import AVFoundation
@@ -74,6 +77,9 @@ final class AudioPlayerService: NSObject, ObservableObject {
     private var fallbackStreamResolver: ((String) async throws -> [URL])?
     private var historyRecorder: ((Track) -> Void)?
 
+    /// Статистика прослушивания (подключается из AppServices).
+    private var stats: ListeningStatsService?
+
     /// Оффлайн-кэш прослушанных треков (подключается из AppServices).
     private var audioCache: AudioCacheService?
     /// Прогрев серверного кэша для треков очереди (AppServices).
@@ -81,6 +87,8 @@ final class AudioPlayerService: NSObject, ObservableObject {
 
     private var areRemoteCommandsConfigured = false
     private var isPausedByUser = false
+    /// Включение текущего трека уже отмечено в статистике (один раз на запуск).
+    private var didRecordPlayForCurrentTrack = false
 
     /// Кандидаты аудио-URL текущего трека и индекс текущей попытки.
     private var streamCandidates: [URL] = []
@@ -115,11 +123,13 @@ final class AudioPlayerService: NSObject, ObservableObject {
     func configure(streamResolver: @escaping (String) async throws -> [URL],
                    fallbackStreamResolver: ((String) async throws -> [URL])? = nil,
                    historyRecorder: ((Track) -> Void)?,
+                   stats: ListeningStatsService? = nil,
                    audioCache: AudioCacheService? = nil,
                    prefetcher: ((Track) -> Void)? = nil) {
         self.streamResolver = streamResolver
         self.fallbackStreamResolver = fallbackStreamResolver
         self.historyRecorder = historyRecorder
+        self.stats = stats
         self.audioCache = audioCache
         self.prefetcher = prefetcher
     }
@@ -143,6 +153,7 @@ final class AudioPlayerService: NSObject, ObservableObject {
                 if seconds.isFinite, seconds >= 0 {
                     self.currentTime = seconds
                     self.updateNowPlayingElapsed()
+                    self.recordListenTick()
                     self.prefetchNextTrackIfDue()
                 }
             }
@@ -290,6 +301,7 @@ final class AudioPlayerService: NSObject, ObservableObject {
         isPausedByUser = false
         didPrefetchNext = false
         didPreloadNext = false
+        didRecordPlayForCurrentTrack = false
         currentTrack = nil
         queue = []
         queueIndex = 0
@@ -320,6 +332,7 @@ final class AudioPlayerService: NSObject, ObservableObject {
         lastAttemptFailure = nil
         didPrefetchNext = false
         didPreloadNext = false
+        didRecordPlayForCurrentTrack = false
 
         historyRecorder?(track)
         updateNowPlayingInfo()
@@ -460,9 +473,29 @@ final class AudioPlayerService: NSObject, ObservableObject {
         isBuffering = false
         isPlaying = true
         playbackError = nil
+        recordPlayIfNeeded()
         updateNowPlayingInfo()
         cacheCurrentTrackIfNeeded()
         preloadNextQueueTrack()
+    }
+
+    /// Первое реальное звучание трека — отмечаем «включение» в статистике:
+    /// один раз на запуск трека; пауза/продолжение, возврат после прерывания
+    /// и повтор трека повторным включением не считаются. Трек, который так
+    /// и не заиграл (сбой или таймаут кандидата), в счётчик не попадает.
+    private func recordPlayIfNeeded() {
+        guard let stats, let track = currentTrack, !didRecordPlayForCurrentTrack else { return }
+        didRecordPlayForCurrentTrack = true
+        stats.recordPlay(track)
+    }
+
+    /// Тик периодического наблюдателя (0.5 с): звук реально идёт
+    /// (timeControlStatus == .playing) — добавляем пол-секунды в статистику.
+    /// Пауза, буферизация и stalled-состояния в время прослушивания не идут.
+    private func recordListenTick() {
+        guard let stats, let track = currentTrack,
+              player?.timeControlStatus == .playing else { return }
+        stats.addListenTime(0.5, for: track)
     }
 
     /// Текущий трек играет с сервера — докачиваем его в оффлайн-кэш в фоне,
