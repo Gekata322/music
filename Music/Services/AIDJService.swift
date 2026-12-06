@@ -55,6 +55,7 @@ enum AIServiceError: Error, LocalizedError {
     case notConfigured
     case emptyLibrary
     case emptyResponse
+    case truncatedResponse
     case badResponseFormat(detail: String)
     case blocked(reason: String)
     case http(status: Int, message: String)
@@ -68,6 +69,8 @@ enum AIServiceError: Error, LocalizedError {
             return "Медиатека пуста — ИИ не из чего выбирать. Добавь треки в избранное (звёздочка в поиске) или послушай что-нибудь."
         case .emptyResponse:
             return "AI-сервис вернул пустой ответ. Попробуй ещё раз."
+        case .truncatedResponse:
+            return "AI уложился в лимит токенов и не вернул ответ целиком. Запроси меньше треков и попробуй ещё раз."
         case .badResponseFormat(let detail):
             return "Не удалось разобрать ответ AI. \(detail)"
         case .blocked(let reason):
@@ -205,15 +208,11 @@ final class AIDJService {
         let instruction = Self.libraryInstruction(limit: limit)
         let userContent = Self.buildLibraryContent(library: capped, userRequest: userRequest)
 
-        let modelOutput: String
-        switch configuration.provider {
-        case .gemini:
-            modelOutput = try await requestGemini(prompt: instruction + "\n\n" + userContent, configuration: configuration)
-        case .openAICompatible:
-            modelOutput = try await requestOpenAICompatible(prompt: userContent, systemInstruction: instruction, configuration: configuration)
+        let parsed = try await requestJSON(configuration: configuration,
+                                           instruction: instruction,
+                                           userContent: userContent) {
+            Self.parseTrackIDs($0)
         }
-
-        let parsed = try Self.parseTrackIDs(modelOutput)
 
         let knownIDs = Set(capped.map(\.videoId))
         var accepted: [String] = []
@@ -278,15 +277,12 @@ final class AIDJService {
         let userContent = "ЗАПРОС ПОЛЬЗОВАТЕЛЯ: \(trimmed.isEmpty ? "Собери бодрый плейлист на каждый день." : trimmed)"
         let instruction = Self.generationInstruction(count: count)
 
-        let modelOutput: String
-        switch configuration.provider {
-        case .gemini:
-            modelOutput = try await requestGemini(prompt: instruction + "\n\n" + userContent, configuration: configuration)
-        case .openAICompatible:
-            modelOutput = try await requestOpenAICompatible(prompt: userContent, systemInstruction: instruction, configuration: configuration)
+        let parsed = try await requestJSON(configuration: configuration,
+                                           instruction: instruction,
+                                           userContent: userContent) {
+            Self.parseGeneratedTracks($0)
         }
 
-        let parsed = try Self.parseGeneratedTracks(modelOutput)
         guard !parsed.tracks.isEmpty else { throw AIServiceError.noUsableTracks }
 
         return AIGeneratedTracks(tracks: parsed.tracks,
@@ -308,6 +304,37 @@ final class AIDJService {
         """
     }
 
+    // MARK: Запрос с автоповтором
+
+    /// Один запрос к модели + автоматическая вторая попытка, если ответ
+    /// не удалось разобрать как JSON: со второй попытки в промпт добавляется
+    /// требование вернуть ровно JSON без текста вокруг.
+    private func requestJSON<T>(configuration: AIConfiguration,
+                                instruction: String,
+                                userContent: String,
+                                parse: (String) throws -> T) async throws -> T {
+        var clarifier = ""
+        for attempt in 0...1 {
+            let output: String
+            switch configuration.provider {
+            case .gemini:
+                output = try await requestGemini(prompt: instruction + clarifier + "\n\n" + userContent,
+                                                 configuration: configuration)
+            case .openAICompatible:
+                output = try await requestOpenAICompatible(prompt: userContent,
+                                                           systemInstruction: instruction + clarifier,
+                                                           configuration: configuration)
+            }
+            do {
+                return try parse(output)
+            } catch let error as AIServiceError {
+                guard case .badResponseFormat = error, attempt == 0 else { throw error }
+                clarifier = "\n\nВАЖНО: прошлый ответ не удалось разобрать. Ответь ровно одним валидным JSON-объектом — без markdown, без ``` и без любого текста вокруг."
+            }
+        }
+        throw AIServiceError.emptyResponse
+    }
+
     // MARK: Google Gemini
 
     private func requestGemini(prompt: String, configuration: AIConfiguration) async throws -> String {
@@ -326,20 +353,41 @@ final class AIDJService {
         request.timeoutInterval = 90
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
 
-        let body: [String: Any] = [
-            "contents": [
-                ["parts": [["text": prompt]]]
-            ],
-            "generationConfig": [
+        // Думающие модели Gemini тратят выходные токены на рассуждения:
+        // даём большой лимит и пробуем отключить thinking — иначе при
+        // малом лимите ответ приходит пустым (finishReason MAX_TOKENS).
+        // Если модель не знает thinkingConfig, на 400 убираем его и повторяем.
+        var omitThinkingConfig = false
+        while true {
+            var generationConfig: [String: Any] = [
                 "responseMimeType": "application/json",
                 "temperature": 0.9,
-                "maxOutputTokens": 4096
+                "maxOutputTokens": 16384
             ]
-        ]
-        request.httpBody = try JSONSerialization.data(withJSONObject: body)
+            if !omitThinkingConfig {
+                generationConfig["thinkingConfig"] = ["thinkingBudget": 0]
+            }
 
-        let data = try await perform(request: request)
-        return try Self.extractGeminiText(from: data)
+            let body: [String: Any] = [
+                "contents": [
+                    ["parts": [["text": prompt]]]
+                ],
+                "generationConfig": generationConfig
+            ]
+            request.httpBody = try JSONSerialization.data(withJSONObject: body)
+
+            do {
+                let data = try await perform(request: request)
+                return try Self.extractGeminiText(from: data)
+            } catch let error as AIServiceError {
+                guard case .http(let status, let message) = error, status == 400 else { throw error }
+                if !omitThinkingConfig, message.lowercased().contains("thinking") {
+                    omitThinkingConfig = true
+                    continue
+                }
+                throw error
+            }
+        }
     }
 
     private static func extractGeminiText(from data: Data) throws -> String {
@@ -355,16 +403,27 @@ final class AIDJService {
               let firstCandidate = candidates.first else {
             throw AIServiceError.badResponseFormat(detail: "В ответе нет поля candidates.")
         }
-        if let finishReason = firstCandidate["finishReason"] as? String,
-           finishReason.uppercased() == "SAFETY" {
+
+        let finishReason = (firstCandidate["finishReason"] as? String)?.uppercased()
+        if finishReason == "SAFETY" {
             throw AIServiceError.blocked(reason: "SAFETY")
         }
+
         guard let content = firstCandidate["content"] as? [String: Any],
               let parts = content["parts"] as? [[String: Any]] else {
+            if finishReason == "MAX_TOKENS" {
+                throw AIServiceError.truncatedResponse
+            }
             throw AIServiceError.badResponseFormat(detail: "В ответе нет текста модели.")
         }
+
         let text = parts.compactMap { $0["text"] as? String }.joined()
-        guard !text.isEmpty else { throw AIServiceError.emptyResponse }
+        guard !text.isEmpty else {
+            if finishReason == "MAX_TOKENS" {
+                throw AIServiceError.truncatedResponse
+            }
+            throw AIServiceError.emptyResponse
+        }
         return text
     }
 
@@ -554,7 +613,8 @@ final class AIDJService {
         return (suggestions, comment.trimmingCharacters(in: .whitespacesAndNewlines))
     }
 
-    /// Снимает markdown-обёртку ```json ... ``` (даже если их несколько) и вырезает JSON от первой { до последней }.
+    /// Снимает markdown-обёртку ```json ... ``` (даже если их несколько), вырезает
+    /// размышления «думающих» моделей (<think>…</think>) и берёт JSON от первой { до последней }.
     private static func extractJSONObject(from text: String) -> String? {
         var cleaned = text.trimmingCharacters(in: .whitespacesAndNewlines)
         if let thinkEnd = cleaned.range(of: "</think>") {
@@ -586,4 +646,3 @@ final class AIDJService {
         return base
     }
 }
-
