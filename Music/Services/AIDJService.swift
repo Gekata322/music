@@ -208,10 +208,12 @@ final class AIDJService {
         let instruction = Self.libraryInstruction(limit: limit)
         let userContent = Self.buildLibraryContent(library: capped, userRequest: userRequest)
 
+        // Замыкание parse имеет тип (String) throws -> T: вызов бросающей
+        // функции внутри обязан быть помечен try, иначе сборка не проходит.
         let parsed = try await requestJSON(configuration: configuration,
                                            instruction: instruction,
                                            userContent: userContent) {
-            Self.parseTrackIDs($0)
+            try Self.parseTrackIDs($0)
         }
 
         let knownIDs = Set(capped.map(\.videoId))
@@ -277,10 +279,11 @@ final class AIDJService {
         let userContent = "ЗАПРОС ПОЛЬЗОВАТЕЛЯ: \(trimmed.isEmpty ? "Собери бодрый плейлист на каждый день." : trimmed)"
         let instruction = Self.generationInstruction(count: count)
 
+        // Аналогично: замыкание throwing — внутри обязателен try.
         let parsed = try await requestJSON(configuration: configuration,
                                            instruction: instruction,
                                            userContent: userContent) {
-            Self.parseGeneratedTracks($0)
+            try Self.parseGeneratedTracks($0)
         }
 
         guard !parsed.tracks.isEmpty else { throw AIServiceError.noUsableTracks }
