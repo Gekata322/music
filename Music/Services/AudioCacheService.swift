@@ -57,7 +57,8 @@ final class AudioCacheService {
             try? FileManager.default.removeItem(at: url) // битый/недокачанный — убираем
             return nil
         }
-        try? FileManager.default.setModificationDate(Date(), ofItemAtPath: url.path)
+        // Обновляем дату доступа для LRU (правильный API — setAttributes).
+        try? FileManager.default.setAttributes([.modificationDate: Date()], ofItemAtPath: url.path)
         return url
     }
 
