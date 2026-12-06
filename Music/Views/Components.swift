@@ -7,6 +7,7 @@
 //
 
 import SwiftUI
+import UIKit
 
 // MARK: - Тема
 
@@ -18,11 +19,34 @@ enum Theme {
 // MARK: - Обложка
 
 /// Квадратная обложка с плейсхолдером, пока картинка не загрузилась.
+/// С флагом highRes сначала пробуем максимальное разрешение
+/// (maxresdefault 1280×720 / SoundCloud t500x500), при неудаче — исходную
+/// ссылку: обложка перестаёт «мылиться» в полноэкранном плеере.
 struct TrackCover: View {
     let url: URL?
     var size: CGFloat = 48
+    var highRes = false
 
     var body: some View {
+        Group {
+            if highRes, let primary = highResCandidate {
+                HighResCover(primary: primary, fallback: url, size: size)
+            } else {
+                remoteImage(url)
+            }
+        }
+        .frame(width: size, height: size)
+        .clipShape(RoundedRectangle(cornerRadius: size >= 100 ? 12 : 8))
+    }
+
+    /// Ссылка на обложку в максимальном разрешении (если удалось построить).
+    private var highResCandidate: URL? {
+        guard let urlString = url?.absoluteString else { return nil }
+        return Track.highResThumbnailURL(fromString: urlString)
+    }
+
+    @ViewBuilder
+    private func remoteImage(_ url: URL?) -> some View {
         AsyncImage(url: url) { phase in
             switch phase {
             case .success(let image):
@@ -33,8 +57,6 @@ struct TrackCover: View {
                 placeholder
             }
         }
-        .frame(width: size, height: size)
-        .clipShape(RoundedRectangle(cornerRadius: size >= 100 ? 12 : 8))
     }
 
     private var placeholder: some View {
@@ -44,6 +66,49 @@ struct TrackCover: View {
                 .font(.system(size: size * 0.35))
                 .foregroundStyle(.secondary)
         }
+    }
+}
+
+/// Обложка с каскадом источников: primary (maxres) → fallback (исходная).
+/// YouTube на несуществующее maxres отдаёт серую заглушку 120×90 со статусом
+/// 200, поэтому проверяем ширину картинки: маленькая — берём fallback.
+private struct HighResCover: View {
+    let primary: URL
+    let fallback: URL?
+    let size: CGFloat
+
+    @State private var image: UIImage?
+
+    var body: some View {
+        if let image {
+            Image(uiImage: image)
+                .resizable()
+                .aspectRatio(contentMode: .fill)
+        } else {
+            ZStack {
+                Rectangle().fill(Color.white.opacity(0.08))
+                Image(systemName: "music.note")
+                    .font(.system(size: size * 0.35))
+                    .foregroundStyle(.secondary)
+            }
+        }
+        .task(id: primary) {
+            image = await Self.loadBestImage(primary: primary, fallback: fallback)
+        }
+    }
+
+    private static func loadBestImage(primary: URL, fallback: URL?) async -> UIImage? {
+        if let (data, _) = try? await URLSession.shared.data(from: primary),
+           let loaded = UIImage(data: data),
+           loaded.size.width >= 200 {
+            return loaded
+        }
+        if let fallback,
+           let (data, _) = try? await URLSession.shared.data(from: fallback),
+           let loaded = UIImage(data: data) {
+            return loaded
+        }
+        return nil
     }
 }
 
