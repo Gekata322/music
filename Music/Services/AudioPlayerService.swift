@@ -19,7 +19,8 @@
 //    - фоновое воспроизведение (UIBackgroundModes: audio), Now Playing на
 //      экране блокировки (обложка в максимальном разрешении), команды
 //      гарнитуры через MPRemoteCommandCenter;
-//    - автопереход к следующему треку по окончании currentItem.
+//    - автопереход к следующему треку по окончании currentItem,
+//      с включённым повтором — трек начинается заново.
 //
 
 import AVFoundation
@@ -39,6 +40,8 @@ final class AudioPlayerService: NSObject, ObservableObject {
     @Published private(set) var isResolving = false
     @Published private(set) var duration: TimeInterval = 0
     @Published private(set) var currentTime: TimeInterval = 0
+    /// Повтор текущего трека: по окончании он начинается заново.
+    @Published private(set) var isRepeatTrackEnabled = false
     @Published var playbackError: String?
 
     // MARK: Внутреннее состояние
@@ -236,6 +239,11 @@ final class AudioPlayerService: NSObject, ObservableObject {
         startCurrentTrack()
     }
 
+    /// Переключает повтор текущего трека.
+    func toggleRepeat() {
+        isRepeatTrackEnabled.toggle()
+    }
+
     func seek(to seconds: TimeInterval) {
         guard let player else { return }
         let limit = duration > 0 ? duration : seconds
@@ -375,11 +383,22 @@ final class AudioPlayerService: NSObject, ObservableObject {
             queue: .main
         ) { [weak self] _ in
             Task { @MainActor [weak self] in
-                self?.playNextTrack()
+                self?.handleTrackEnd()
             }
         }
 
         player?.replaceCurrentItem(with: item)
+        player?.play()
+    }
+
+    /// Трек доиграл до конца: с включённым повтором начинаем его заново,
+    /// иначе переходим к следующему треку очереди.
+    private func handleTrackEnd() {
+        guard isRepeatTrackEnabled else {
+            playNextTrack()
+            return
+        }
+        seek(to: 0)
         player?.play()
     }
 
@@ -450,8 +469,10 @@ final class AudioPlayerService: NSObject, ObservableObject {
 
     /// Прогрев: на ~70% текущего трека заранее просим сервер извлечь следующий —
     /// к моменту переключения прямая ссылка уже в серверном кэше (2 часа).
+    /// При включённом повторе следующий трек очереди не прогреваем: он
+    /// не понадобится, пока играет текущий.
     private func prefetchNextTrackIfDue() {
-        guard !didPrefetchNext, isPlaying, duration > 0 else { return }
+        guard !didPrefetchNext, isPlaying, !isRepeatTrackEnabled, duration > 0 else { return }
         guard currentTime >= duration * 0.7 else { return }
         didPrefetchNext = true
         guard let next = queue[safe: queueIndex + 1] else { return }
