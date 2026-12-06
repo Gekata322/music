@@ -135,7 +135,7 @@ struct SearchView: View {
                 newPlaylistName = ""
                 isCreatePlaylistShown = true
             } label: {
-                Label("Новый плейлист…", systemImage: "plus")
+                Label("В плейлист", systemImage: "music.note.list")
             }
         } label: {
             Label("В плейлист", systemImage: "music.note.list")
@@ -153,9 +153,31 @@ struct SearchView: View {
             do {
                 results = try await youTube.search(query)
                 didSearch = true
+                prefetchTopResults()
             } catch {
                 errorMessage = error.userMessage
                 didSearch = true
+            }
+        }
+    }
+
+    // MARK: Прогрев сервера
+
+    /// Первые результаты поиска заранее извлекаются на сервере аудио: к моменту
+    /// тапа поток уже лежит в серверном кэше (2 часа) и трек включается
+    /// мгновенно, без ожидания извлечения. Извлечения идут по очереди с паузой,
+    /// чтобы не грузить бесплатный инстанс параллельными yt-dlp-процессами.
+    private func prefetchTopResults() {
+        guard youTube.hasBackend else { return }
+        let service = youTube
+        let top = Array(results.prefix(3))
+        for (offset, track) in top.enumerated() {
+            let delay = UInt64(offset) * 800_000_000
+            Task { @MainActor in
+                if delay > 0 {
+                    try? await Task.sleep(nanoseconds: delay)
+                }
+                await service.prefetchStream(videoId: track.videoId)
             }
         }
     }
