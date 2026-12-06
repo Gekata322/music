@@ -34,11 +34,17 @@ FastAPI + yt-dlp + pytubefix:
     ≈ самому медленному источнику, а не сумме), извлечения разных треков идут
     одновременно (до 3, блокировка по videoId), а проксирование переиспользует
     keep-alive соединения — AVPlayer не платит TLS-handshake за каждый
-    HEAD/GET/Range запрос.
+    HEAD/GET/Range запрос. Выдача /search отдаётся с gzip-сжатием и
+    Cache-Control на 5 минут: URLSession iOS расжимает gzip прозрачно и может
+    отдать повторный запрос из локального кэша; аудио-эндпоинты (/play,
+    /stream) gzip не затрагивается — AVPlayer нужен чистый поток с
+    корректными Range-заголовками.
 """
 
 import asyncio
+import gzip
 import hashlib
+import json
 import logging
 import os
 import re
@@ -59,12 +65,13 @@ from fastapi.responses import RedirectResponse, StreamingResponse
 
 # ---------------------------------------------------------------- Настройки
 
-APP_VERSION = "1.4.0"
+APP_VERSION = "1.4.1"
 
 STREAM_TTL_SECONDS = 2 * 60 * 60      # кэш прямых ссылок на аудиопоток — 2 часа
 NEGATIVE_TTL_SECONDS = 30             # короткий кэш неудачных извлечений — 30 сек
 SEARCH_TTL_SECONDS = 10 * 60          # кэш поисковой выдачи
 YOUTUBE_BLOCK_TTL_SECONDS = 10 * 60   # пауза между повторными попытками YouTube
+SEARCH_CLIENT_CACHE_SECONDS = 300     # Cache-Control для /search — 5 минут
 
 # videoId: либо 11 символов YouTube, либо SoundCloud-трек «sc_<числовой id>».
 VIDEO_ID_RE = re.compile(r"^(?:sc_\d{3,}|[A-Za-z0-9_-]{11})$", re.IGNORECASE)
@@ -929,30 +936,49 @@ async def health() -> dict:
 
 @app.get("/search")
 async def search(
+    request: Request,
     q: str = Query(..., description="Поисковый запрос"),
     limit: int = Query(20, ge=1, le=50),
-) -> dict:
+) -> Response:
+    """Поиск по YouTube + SoundCloud с компактным JSON-ответом.
+
+    Тело сериализуется без пробелов и отдаётся в gzip (если клиент послал
+    Accept-Encoding: gzip — URLSession на iOS делает это всегда и расжимает
+    ответ прозрачно): выдача на 20 треков уезжает ~3 КБ вместо ~15-20 КБ,
+    на мобильном канале это заметно быстрее. Cache-Control на 5 минут
+    позволяет URLSession отдавать повторные запросы из локального кэша.
+    Аудио-эндпоинты /play и /stream gzip не затрагивает — AVPlayer'у нужен
+    чистый поток с корректными Range-заголовками."""
     query = q.strip()
     if not query:
         raise HTTPException(status_code=400, detail="Пустой поисковый запрос")
 
     cache_key = f"{limit}:{query.lower()}"
-    cached = SEARCH_CACHE.get(cache_key)
-    if cached is not None:
-        return {"query": query, "results": cached}
+    results = SEARCH_CACHE.get(cache_key)
+    if results is None:
+        try:
+            results = await asyncio.to_thread(search_sync, query, limit)
+        except Exception as exc:
+            log.warning("search failed: %s", exc)
+            raise HTTPException(status_code=502,
+                                detail=f"Не удалось выполнить поиск: {exc}")
 
-    try:
-        results = await asyncio.to_thread(search_sync, query, limit)
-    except Exception as exc:
-        log.warning("search failed: %s", exc)
-        raise HTTPException(status_code=502,
-                            detail=f"Не удалось выполнить поиск: {exc}")
+        if not results:
+            raise HTTPException(status_code=404, detail="Ничего не найдено")
 
-    if not results:
-        raise HTTPException(status_code=404, detail="Ничего не найдено")
+        SEARCH_CACHE.set(cache_key, results)
 
-    SEARCH_CACHE.set(cache_key, results)
-    return {"query": query, "results": results}
+    body = json.dumps({"query": query, "results": results},
+                      ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    headers = {
+        "Cache-Control": f"public, max-age={SEARCH_CLIENT_CACHE_SECONDS}",
+        "Vary": "Accept-Encoding",
+    }
+    if "gzip" in (request.headers.get("accept-encoding") or "").lower():
+        body = gzip.compress(body, compresslevel=6)
+        headers["Content-Encoding"] = "gzip"
+    return Response(content=body, media_type="application/json; charset=utf-8",
+                    headers=headers)
 
 
 @app.get("/stream/{video_id}")
