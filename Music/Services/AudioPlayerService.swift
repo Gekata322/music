@@ -9,9 +9,11 @@
 //    - оффлайн-кэш: треки, уже звучавшие через сервер, сохраняются на диск
 //      (AudioCacheService, до 1 ГБ LRU) и при повторном включении играют
 //      мгновенно — локальный файл, без сети и без сервера;
-//    - prefetch: на ~70% текущего трека заранее просим сервер извлечь
-//      следующий — переключение очереди происходит без паузы; треки, которые
-//      пользователь добавил в очередь «руками», извлекаются сразу;
+//    - предзагрузка очереди: пока играет текущий трек, следующий целиком
+//      докачивается в оффлайн-кэш устройства — переключение происходит
+//      мгновенно с локального файла; трек за ним (+2) заранее извлекается
+//      на сервере на ~70% текущего; треки, добавленные в очередь «руками»
+//      («Следующим»), качаются сразу;
 //    - таймаут старта адаптивный: холодный Render просыпается до минуты,
 //      поэтому кандидату своего сервера даётся 60 секунд, зеркалам — 15;
 //    - кандидаты потока пробуются по очереди: сбой или таймаут старта —
@@ -67,7 +69,7 @@ final class AudioPlayerService: NSObject, ObservableObject {
 
     /// Оффлайн-кэш прослушанных треков (подключается из AppServices).
     private var audioCache: AudioCacheService?
-    /// Прогрев серверного кэша для следующего трека очереди (AppServices).
+    /// Прогрев серверного кэша для треков очереди (AppServices).
     private var prefetcher: ((Track) -> Void)?
 
     private var areRemoteCommandsConfigured = false
@@ -79,8 +81,10 @@ final class AudioPlayerService: NSObject, ObservableObject {
     private var usedFallbackResolver = false
     private var lastAttemptFailure: String?
 
-    /// Prefetch следующего трека уже выполнен для текущего воспроизведения.
+    /// Прогрев сервера для треков +1/+2 уже выполнен для текущего воспроизведения.
     private var didPrefetchNext = false
+    /// Следующий трек очереди уже запущен на докачку в оффлайн-кэш устройства.
+    private var didPreloadNext = false
     /// Треки, фон-докачка которых в оффлайн-кэш уже запущена.
     private var cachingVideoIds: Set<String> = []
 
@@ -185,9 +189,10 @@ final class AudioPlayerService: NSObject, ObservableObject {
         }
         updated.insert(track, at: min(queueIndex + 1, updated.count))
         queue = updated
-        // Трек следующий в очереди — извлекаем его на сервере сразу, чтобы
-        // переключение произошло без паузы на извлечение.
-        prefetchTrack(track)
+        // Трек следующий в очереди — целиком докачиваем его в оффлайн-кэш
+        // устройства (заодно прогревается сервер), чтобы переключение
+        // произошло мгновенно, с локального файла.
+        preloadIntoCache(track)
     }
 
     func appendToQueue(_ track: Track) {
@@ -197,7 +202,13 @@ final class AudioPlayerService: NSObject, ObservableObject {
         }
         guard !queue.contains(where: { $0.videoId == track.videoId }) else { return }
         queue.append(track)
-        prefetchTrack(track)
+        // Если добавленный трек стал следующим в очереди — качаем его целиком
+        // в оффлайн-кэш; дальние треки достаточно прогреть на сервере.
+        if queue.count - 1 == queueIndex + 1 {
+            preloadIntoCache(track)
+        } else {
+            prefetchTrack(track)
+        }
     }
 
     func togglePlayPause() {
@@ -271,6 +282,7 @@ final class AudioPlayerService: NSObject, ObservableObject {
         isResolving = false
         isPausedByUser = false
         didPrefetchNext = false
+        didPreloadNext = false
         currentTrack = nil
         queue = []
         queueIndex = 0
@@ -300,6 +312,7 @@ final class AudioPlayerService: NSObject, ObservableObject {
         usedFallbackResolver = false
         lastAttemptFailure = nil
         didPrefetchNext = false
+        didPreloadNext = false
 
         historyRecorder?(track)
         updateNowPlayingInfo()
@@ -432,7 +445,8 @@ final class AudioPlayerService: NSObject, ObservableObject {
         }
     }
 
-    /// Звук пошёл — снимаем все «грузовые» состояния и в фоне сохраняем трек в оффлайн-кэш.
+    /// Звук пошёл — снимаем все «грузовые» состояния и в фоне наполняем
+    /// оффлайн-кэш: текущий трек и следующий в очереди.
     private func markPlaying() {
         startTimeoutTask?.cancel()
         isResolving = false
@@ -441,6 +455,7 @@ final class AudioPlayerService: NSObject, ObservableObject {
         playbackError = nil
         updateNowPlayingInfo()
         cacheCurrentTrackIfNeeded()
+        preloadNextQueueTrack()
     }
 
     /// Текущий трек играет с сервера — докачиваем его в оффлайн-кэш в фоне,
@@ -467,20 +482,58 @@ final class AudioPlayerService: NSObject, ObservableObject {
         }
     }
 
-    /// Прогрев: на ~70% текущего трека заранее просим сервер извлечь следующий —
-    /// к моменту переключения прямая ссылка уже в серверном кэше (2 часа).
-    /// При включённом повторе следующий трек очереди не прогреваем: он
-    /// не понадобится, пока играет текущий.
+    /// Следующий трек очереди целиком докачивается в оффлайн-кэш устройства,
+    /// пока играет текущий: когда очередь до него дойдёт, AVPlayer откроет
+    /// локальный файл — мгновенно, без сети, сервера и паузы. Загрузка идёт
+    /// через тот же {backend}/play/{id}, поэтому сервер параллельно прогревается.
+    /// С включённым повтором следующий трек не качаем: он не понадобится,
+    /// пока играет текущий.
+    private func preloadNextQueueTrack() {
+        guard !didPreloadNext, isPlaying, !isRepeatTrackEnabled else { return }
+        didPreloadNext = true
+        guard let next = queue[safe: queueIndex + 1] else { return }
+        preloadIntoCache(next)
+    }
+
+    /// Фоновая докачка трека в оффлайн-кэш устройства: резолвим URL и скачиваем
+    /// файл целиком (одновременно это прогревает сервер — извлечение готово).
+    /// Ошибки глушатся: предзагрузка никогда не ломает воспроизведение.
+    private func preloadIntoCache(_ track: Track) {
+        guard let audioCache, let resolver = streamResolver else { return }
+        guard audioCache.cachedFile(for: track.videoId) == nil else { return }
+        guard !cachingVideoIds.contains(track.videoId) else { return }
+        cachingVideoIds.insert(track.videoId)
+        let videoId = track.videoId
+        Task { [weak self] in
+            defer { self?.cachingVideoIds.remove(videoId) }
+            guard let url = (try? await resolver(videoId))?.first, !url.isFileURL else { return }
+            do {
+                let (tempURL, _) = try await URLSession.shared.download(from: url)
+                self?.audioCache?.storeDownloadedFile(at: tempURL, for: videoId)
+            } catch {
+                // Не критично: трек доиграет из сети, кэш появится при следующем прослушивании.
+            }
+        }
+    }
+
+    /// Прогрев очереди на ~70% текущего трека: сервер заранее извлекает треки,
+    /// стоящие следом (+1 и +2). Трек +1 к этому моменту обычно уже качается
+    /// в оффлайн-кэш устройства (запущен при старте текущего) — его не дублируем.
+    /// При включённом повторе ничего не прогреваем: следующий трек не
+    /// понадобится, пока играет текущий.
     private func prefetchNextTrackIfDue() {
         guard !didPrefetchNext, isPlaying, !isRepeatTrackEnabled, duration > 0 else { return }
         guard currentTime >= duration * 0.7 else { return }
         didPrefetchNext = true
-        guard let next = queue[safe: queueIndex + 1] else { return }
-        prefetchTrack(next)
+        for offset in 1...2 {
+            guard let upcoming = queue[safe: queueIndex + offset] else { break }
+            guard !cachingVideoIds.contains(upcoming.videoId) else { continue }
+            prefetchTrack(upcoming)
+        }
     }
 
-    /// Извлечение трека на сервере заранее: треки, добавленные в очередь «руками»
-    /// или стоящие следующими, прогреваются сразу, а не в момент переключения.
+    /// Дальний прогрев: сервер извлекает трек заранее (GET /stream), чтобы к
+    /// моменту переключения прямая ссылка уже была в серверном кэше (2 часа).
     /// Ошибки глушатся внутри prefetcher-замыкания и в prefetchStream.
     private func prefetchTrack(_ track: Track) {
         guard audioCache?.cachedFile(for: track.videoId) == nil else { return }
