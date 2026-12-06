@@ -384,7 +384,9 @@ final class YouTubeMusicService {
                 lastError = error.localizedDescription
             }
         }
-        throw YouTubeMusicError.streamUnavailable
+        // Бросаем с деталями: lastError реально читается — без этого компилятор
+        // ругается «variable 'lastError' was written to, but never read».
+        throw YouTubeMusicError.noWorkingInstance(detail: lastError)
     }
 
     /// Прогрев серверного кэша: GET /stream/{id} запускает извлечение на сервере
